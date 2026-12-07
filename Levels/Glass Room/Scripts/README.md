@@ -1,9 +1,6 @@
 # Scripts
 
-Planned contents (nothing exists yet):
+* `gesture_sandbox.gd`: builds the sandbox test room (environment, floor, distance markers, Player, gesture layer, help text).
 
-* The host-side round state machine (pure logic, driven by an injectable clock so it can be tested headless).
-* Secret selection, answer matching and scoring (pure logic, no scenes).
-* The level presenter that connects match events to the HUD, the performer, the observers and sound.
-
-Pattern to follow: the same split used by `Gameplay/BalanceScale/` (rules object, match state machine, presenter).
+Planned (nothing exists yet): the host-side round state machine (pure logic, injectable clock), secret selection,
+answer matching and scoring, and the level presenter. Pattern to follow: `Gameplay/BalanceScale/`.

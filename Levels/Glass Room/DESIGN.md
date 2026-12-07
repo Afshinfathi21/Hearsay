@@ -1,8 +1,8 @@
 # The Glass Room: Stage 1 Design (for approval)
 
-**Stage 1 only.** This branch (`glass-room`, created from `balance-scale`) contains this document and empty,
-documented folders. It contains no scripts, scenes, shaders, animations or placeholders, and it changes no existing file.
-Nothing is implemented until you approve Stage 2.
+**Stage 1 (sections 0 to 16) was design only. Stage 2 has started: see section 17 for what is built, what was measured
+and where the implementation differs from this design.** The branch is `glass-room`, created from `balance-scale`;
+no existing file is changed.
 
 Everything in section 5 was measured on the real project files with the Godot 4.7 build; anything not yet tested
 is marked **(to verify)**.
@@ -523,11 +523,11 @@ There are no scripts, scenes or placeholders.
 
 | # | Milestone | Size | Result / acceptance |
 |---|---|---|---|
-| M0 | **Foundation and spikes**: shared `NetSession` + `MatchSetup` (with Balance Scale); a throwaway rig spike: `TwoBoneIK3D` on this rig, hand-shape approach (D1), readability of hands through glass at 5 m | M | decisions D1/D4 confirmed by evidence |
-| M1 | **Gesture data model**: pose parameters, quantised packing, `GestureLibrary` | S | pure-data tests: pack/unpack round trips, limits |
-| M2 | **Controllers (offline)**: arms (IK), head, body/posture, coordinator; sandbox scene | M | headless pose tests plus screenshots |
-| M3 | **Hand poses** (art via the Blender script) + `HandPoseController` | M | all presets visible and distinct at 5 m |
-| M4 | **Input layer**: the control scheme and gesture help HUD | S | playtest feedback |
+| M0 | **Foundation and spikes** (rig, IK and hand-legibility spikes DONE, section 17; the shared network foundation is NOT started): shared `NetSession` + `MatchSetup` (with Balance Scale); a throwaway rig spike: `TwoBoneIK3D` on this rig, hand-shape approach (D1), readability of hands through glass at 5 m | M | decisions D1/D4 confirmed by evidence |
+| M1 | **Gesture data model** (DONE, section 17): pose parameters, quantised packing, `GestureLibrary` | S | pure-data tests: pack/unpack round trips, limits |
+| M2 | **Controllers (offline)** (DONE, section 17): arms (IK), head, body/posture, coordinator; sandbox scene | M | headless pose tests plus screenshots |
+| M3 | **Hand poses** (DONE with generated meshes, section 17; was: art via the Blender script) + `HandPoseController` | M | all presets visible and distinct at 5 m |
+| M4 | **Input layer** (first version DONE, needs playtesting, section 17): the control scheme and gesture help HUD | S | playtest feedback |
 | M5 | **Glass Room environment**: greybox rooms, glass, lighting, doors, audio buses | M | rendered visibility test: hands and feet visible from all observer spots |
 | M6 | **Secrets and guessing logic**: data schema, library, selection, matching, config | M | matching and selection tests; custom content validation |
 | M7 | **Round state machine (no network)** with fake clock and bot performers/observers | M | full match plays offline |
@@ -557,3 +557,65 @@ There are no scripts, scenes or placeholders.
   is modified.
 * Nothing is implemented. To start Stage 2, reply with your decisions (for example "D1 C, D2 yes, D6 Steam voice, rest as
   recommended") and I will begin at M0.
+
+---
+
+## 17. Stage 2 progress: the gesture system (milestones M1 to M4, offline)
+
+Built and tested; **not yet networked and not yet part of the Glass Room level.** Try it: open
+`Levels/Glass Room/Scenes/gesture_sandbox.tscn` and press F6.
+
+### 17.1 What exists
+
+| Part | Files | Notes |
+|---|---|---|
+| Pose data and network format | `Gameplay/Gestures/Data/gesture_pose.gd` | arm targets, hand shapes and wrist roll, head, torso, shrug, posture; **17 bytes** per pose (about 255 B/s at 15 Hz); invalid packets are rejected |
+| Gesture library | `Gameplay/Gestures/Data/gesture_library.gd` | 17 named poses; they combine freely |
+| Arms, head, torso, posture | `Gameplay/Gestures/Controllers/` | arms solved to a wrist target measured on the chest; crouch and kneel with planted feet |
+| Hand shapes | `hand_pose_controller.gd`, `Data/hand_shape_data.gd`, `assets/glass_room/build_hands.py` | 9 shapes per hand that **morph smoothly** into each other |
+| Smoothing | `spring.gd` | critically damped springs with a top hand speed, identical at any frame rate |
+| Input (local) | `gesture_input.gd` | mouse moves the hands, keys pick shapes and posture |
+| Sandbox | `Levels/Glass Room/Scenes/gesture_sandbox.tscn` | a real Player with the gesture layer, distance markers, front camera |
+| Tests | `tests/gesture_*_test.gd` | 205 checks: pose and format, real-rig measurements, hands, input, real Player walking, precision and smoothness |
+
+### 17.2 Where the implementation differs from the design, and why
+
+| Design said | What was built | Why |
+|---|---|---|
+| Hands as blend shapes (D1 option C), changing the shared character art | **Hand shapes generated with trimesh and morphed at runtime as blend shapes**, attached to the Hand bones; the baked-in hands are hidden at runtime by collapsing their vertices | Blender is not available in this environment; the generator is the same tool your balance-scale assets already use. **The shared character file is unchanged**, so D2 did not need to be exercised. |
+| `TwoBoneIK3D` for the arms | **Own analytic two-bone solver** (also used for the legs) | Deterministic on every client, directly testable and no extra scene nodes. |
+| (not foreseen) | **`BoneBase`**: the layer remembers each bone's pose and undoes its own change every frame | The first version piled up its changes frame after frame. Found in a render, fixed, covered by tests. |
+
+### 17.3 Refinement pass (feedback: hands too big, some gestures imprecise, motion not smooth enough)
+
+| Problem | Cause | Fix | Measured result |
+|---|---|---|---|
+| Hands too big | hands were drawn at 2x to make fingers readable | **natural size** (about 20 cm, a believable adult hand) with better proportions; `hand_scale` is a single setting to enlarge them | finger counts 2 to 5 readable at **3 m**, countable but small at **5 m** (game field of view, 1280 x 720) |
+| Hand shapes looked wrong (stick thumbs, blobby palm, fused fingers) | first-draft geometry | rebuilt: boxy palm, tapered chunkier fingers, short thumb on the palm side that really tucks for fist and pointing | see `hands-before-after.png` |
+| Palms faced the wrong way (finger counts sideways, shrug palms sideways) | the hand only had a manual roll | **the hand turns by itself** like a real one (palm down for a level arm, forward for a raised forearm, toward the thigh when hanging); `roll` is an extra turn | raised hands: palm toward the observers; shrug: palms up; thumbs-up: thumb points up; pointing: finger along the forearm |
+| "Think" missed the chin by 22 cm | hand-picked numbers | numbers found by search on the real rig | fingertips within 5 cm of the chin |
+| Hands clipped into the body | no body awareness | the wrist is moved to the surface of the torso (measured ellipse) | tested for targets inside the chest |
+| Elbows looked wrong for raised hands | fixed elbow direction | the elbow swings out as the hand rises | 19 cm out for a raised hand |
+| Hands moved like a punch (up to 19 cm per frame) and arced oddly | a gesture blended bone rotations over a long distance | **a gesture starts from where the animator's hand really is** and travels in a straight line with a top speed of 3 m/s; releasing returns the same way, then hands over invisibly | largest frame 7 cm, speed changes by at most 1.6 cm per frame, no overshoot, identical at 30 and 144 fps |
+| Finger shapes popped | instant swap | all shapes share one mesh and **morph** (blend shapes with spring-smoothed weights) | no frame changes a shape by more than 14 percent; about a quarter of a second to settle |
+
+Two Godot details found on the way (kept as comments in the code so nobody repeats them): (1) the importer reorders each mesh's
+vertices separately, so morphing needs the shapes in one file written by the generator; (2) blend shape normals are stored as
+unit vectors, so the mesh uses the "normalized" blend mode with absolute shapes (the "relative" mode left dark patches).
+
+### 17.4 Measured: can observers read the fingers? (risk R1)
+
+Rendered with a normal game field of view (70 degrees) at 1280 x 720, software rendering:
+
+* **Natural size:** fingers 2 to 5 are clearly readable at 3 m; at 5 m the hand is about 20 px tall, still countable but small.
+* **1.15x and 1.3x** help a little at 5 m (a one-line setting).
+* Consequence for the room design: keep the standing zone for observers at **about 3 to 4 m**, and consider a zoom for
+  observers later. The same test should be repeated through the real glass and lighting (milestone M5) and on real hardware.
+
+### 17.5 Known limits (honest list)
+
+* **Controls not playtested by a person.** The scheme in section 4.5 is implemented, but it may turn out too fiddly (risk R2).
+* The hand shapes are stylised and lit with the base normals only while morphing (shading is exact when a shape has settled).
+* Walking while crouched slides the feet; a crouched character keeps the standing collision capsule.
+* Elbow and shoulder limits are minimal; extreme poses can make sleeves intersect the torso.
+* Not started: networking, the level itself, secrets and guessing, scoring, voice, audio, modifiers (milestones M5 to M10).
