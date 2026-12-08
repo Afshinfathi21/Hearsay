@@ -104,6 +104,18 @@ func _process(delta: float) -> void:
 		_sit(player, seat)
 
 
+## Online games seat everybody automatically (chair `index` in `seats`).
+func sit_player_at(player: Node3D, index: int) -> void:
+	if index >= 0 and index < seats.size():
+		_sit(player, seats[index])
+
+
+## Marks a chair as taken by someone else's (remote) player.
+func occupy_seat(player: Node3D, index: int) -> void:
+	if index >= 0 and index < seats.size():
+		seats[index].take(player)
+
+
 func _local_player() -> Node3D:
 	var players := get_players()
 	return players[0] if players.size() > 0 else null
@@ -186,6 +198,8 @@ func _on_modal_closed() -> void:
 
 
 func _on_leave_match() -> void:
+	if NetPlayers.is_online():
+		SteamSession.close()
 	get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn")
 
 

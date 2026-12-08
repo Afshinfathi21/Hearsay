@@ -54,6 +54,10 @@ func _ready() -> void:
 	_build_markers()
 	if spawn_preview_player:
 		_spawn_preview()
+	if NetPlayers.is_online():
+		var net := GlassRoomNet.new()
+		net.name = "GlassRoomNet"   # RPCs find it by path, so every machine must use the same name
+		add_child(net)
 
 
 ## Observer standing points used by the visibility test: a grid over the standing zone.

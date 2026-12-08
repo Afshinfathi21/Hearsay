@@ -1,0 +1,155 @@
+From 8caca7c873712e56f76e875f9898d82b6fee2293 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 17:16:22 +0000
+Subject: [PATCH] Exit Room online race: shared seed, start-room spawns, exit
+ announcements
+
+---
+ Levels/The Exit Room/building_generator.gd |  2 ++
+ networking/net_players.gd                  | 22 ++++++++++++++++++++++
+ networking/steam/steam_lobby.gd            |  6 ++++++
+ ui/hud/solo_match.gd                       | 10 +++++++++-
+ ui/menus/start_scene.gd                    |  4 ++--
+ 5 files changed, 41 insertions(+), 3 deletions(-)
+
+diff --git a/Levels/The Exit Room/building_generator.gd b/Levels/The Exit Room/building_generator.gd
+index e2f4614..a2cffb7 100644
+--- a/Levels/The Exit Room/building_generator.gd	
++++ b/Levels/The Exit Room/building_generator.gd	
+@@ -137,6 +137,8 @@ func _ready() -> void:
+ 	RoomGrid.setup(_gm, null, true)             # the library WITHOUT posts; posts are added below only where walls need them
+ 	if room_cells % 2 == 0:
+ 		push_error("room_cells must be odd so doors can be centred; got %d" % room_cells)
++	if NetPlayers.is_online():
++		seed_value = SteamLobby.level_seed   # same building on every machine
+ 	rng.seed = seed_value if seed_value != 0 else int(Time.get_ticks_usec())
+ 	if base_floor != null:
+ 		_sit_on_base_floor()
+diff --git a/networking/net_players.gd b/networking/net_players.gd
+index 1623ca5..e47d96e 100644
+--- a/networking/net_players.gd
++++ b/networking/net_players.gd
+@@ -17,6 +17,7 @@ const SEND_INTERVAL := 1.0 / 20.0
+ const SMOOTHING := 18.0
+ 
+ signal players_ready  ## everyone is placed; level game logic can start now
++signal announcement(text: String)  ## a short message from another player (e.g. "X REACHED THE EXIT")
+ 
+ var remotes: Dictionary = {}  # peer_id -> Player (remote copy)
+ var names: Dictionary = {}    # peer_id -> display name (Steam name)
+@@ -153,6 +154,18 @@ func _on_peer_disconnected(id: int) -> void:
+ 	_loaded.erase(id)
+ 
+ 
++# --- announcements -----------------------------------------------------------------------------
++
++func announce(text: String) -> void:
++	if is_online():
++		_announce.rpc(text)
++
++
++@rpc("any_peer", "reliable")
++func _announce(text: String) -> void:
++	announcement.emit(text)
++
++
+ # --- movement sync -----------------------------------------------------------------------------
+ 
+ func _send_my_state() -> void:
+@@ -210,6 +223,15 @@ func _spawn_points() -> Array[Transform3D]:
+ 					points.append(t)
+ 				break
+ 
++	if points.is_empty():
++		# Exit Room: the generator lists 9 positions in the start room.
++		for n in _level.find_children("*", "Node3D", true, false):
++			if "spawn_points" in n and not (n.get("spawn_points") as Array).is_empty():
++				var facing := local_player().global_transform.basis
++				for v: Vector3 in n.get("spawn_points"):
++					points.append(Transform3D(facing, v))
++				break
++
+ 	if points.is_empty():
+ 		var base := local_player().global_transform
+ 		for i in 4:
+diff --git a/networking/steam/steam_lobby.gd b/networking/steam/steam_lobby.gd
+index abd7a4e..34971ca 100644
+--- a/networking/steam/steam_lobby.gd
++++ b/networking/steam/steam_lobby.gd
+@@ -17,7 +17,10 @@ const LOBBY_TYPE_FRIENDS_ONLY := 1  # Steam's ELobbyType: 0 private, 1 friends o
+ const ENTER_RESPONSE_SUCCESS := 1   # Steam's EChatRoomEnterResponse
+ const KEY_READY := "ready"
+ const KEY_START := "start_level"
++const KEY_SEED := "level_seed"
+ 
++## Shared random seed for the chosen level (the Exit Room builds the same building from it).
++var level_seed: int = 0
+ var lobby_id: int = 0
+ var in_lobby: bool:
+ 	get: return lobby_id != 0
+@@ -80,6 +83,8 @@ func set_ready(value: bool) -> void:
+ ## then receives it through lobby_data_update and emits match_starting.
+ func start_match(level_path: String) -> void:
+ 	if is_host():
++		level_seed = randi()
++		_steam.call("setLobbyData", lobby_id, KEY_SEED, str(level_seed))  # before the level, so it is there first
+ 		_steam.call("setLobbyData", lobby_id, KEY_START, level_path)
+ 
+ 
+@@ -147,6 +152,7 @@ func _on_lobby_data_update(_success: int, id: int, _member_id: int) -> void:
+ 	var level := str(_steam.call("getLobbyData", lobby_id, KEY_START))
+ 	if level != "" and not _start_sent:
+ 		_start_sent = true
++		level_seed = str(_steam.call("getLobbyData", lobby_id, KEY_SEED)).to_int()
+ 		match_starting.emit(level)
+ 
+ 
+diff --git a/ui/hud/solo_match.gd b/ui/hud/solo_match.gd
+index eb1bdbf..51d08f6 100644
+--- a/ui/hud/solo_match.gd
++++ b/ui/hud/solo_match.gd
+@@ -58,7 +58,14 @@ func _ready() -> void:
+ 		rec.door.passage_rejected.connect(_on_door_passage_rejected)
+ 	generator.room_entered.connect(_on_room_entered)
+ 	generator.exit_reached.connect(_on_exit_reached)
+-	hud.victory_continue.connect(func() -> void: get_tree().change_scene_to_file("res://Levels/Balance Scale/auction_chamber.tscn"))
++	if NetPlayers.is_online():
++		# Online this level is a race through the same building; each player runs their own points.
++		NetPlayers.announcement.connect(func(text: String) -> void: hud.notify({"type": "info", "title": text, "detail": ""}))
++		hud.victory_continue.connect(func() -> void:
++			SteamSession.close()
++			get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn"))
++	else:
++		hud.victory_continue.connect(func() -> void: get_tree().change_scene_to_file("res://Levels/Balance Scale/auction_chamber.tscn"))
+ 	hud.item_use_requested.connect(_on_item_use_requested)
+ 	_current_room = generator.rooms.get(generator.start_room)
+ 	_setup_minigames()
+@@ -216,6 +223,7 @@ func _on_exit_reached(body: Node3D) -> void:
+ 	if body != player or _eliminated or _finished:
+ 		return
+ 	_finished = true
++	NetPlayers.announce("%s REACHED THE EXIT" % (SteamManager.persona_name.to_upper() if SteamManager.persona_name != "" else "A PLAYER"))
+ 	var seconds: int = (Time.get_ticks_msec() - _start_msec) / 1000
+ 	hud.show_victory({
+ 		"points": _points, "place": 1, "total_players": 1, "can_spectate": false,
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index c717414..bed336d 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -10,11 +10,11 @@ extends Node
+ var _players: Array[Dictionary] = []  # local test lobby only
+ var _level_index := 0
+ 
+-## Balance Scale and Glass Room have online rules; The Exit Room is still a movement-only preview.
++## Balance Scale and Glass Room have full online rules; The Exit Room is a race through the same building.
+ const LEVELS := [
+ 	{"name": "BALANCE SCALE", "path": "res://Levels/Balance Scale/auction_chamber.tscn"},
+ 	{"name": "GLASS ROOM", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
+-	{"name": "THE EXIT ROOM (PREVIEW)", "path": ""},  # uses level_path
++	{"name": "THE EXIT ROOM (RACE)", "path": ""},  # uses level_path
+ ]
+ 
+ 
+-- 
+2.43.0
+

@@ -9,6 +9,7 @@ signal ready_toggled(ready: bool)
 signal start_requested
 signal leave_requested
 signal back_requested
+signal level_chosen(index: int)
 
 @export var row_scene: PackedScene
 @export var min_players_to_start := 2
@@ -27,8 +28,10 @@ signal back_requested
 @onready var hint_label: Label = %HintLabel
 @onready var back_button: Button = %BackButton
 
+var level_option: OptionButton  # host only; built in code so the scene file is untouched
 var _in_room := false
 var _local_ready := false
+var _level_choices := 0
 
 
 func _ready() -> void:
@@ -37,6 +40,11 @@ func _ready() -> void:
 	ready_button.toggled.connect(_on_ready_toggled)
 	start_button.pressed.connect(start_requested.emit)
 	back_button.pressed.connect(_on_back)
+	level_option = OptionButton.new()
+	level_option.visible = false
+	level_option.item_selected.connect(func(i: int) -> void: level_chosen.emit(i))
+	room_panel.add_child(level_option)
+	room_panel.move_child(level_option, hint_label.get_index())
 	visibility_changed.connect(func() -> void:
 		if visible and not _in_room:
 			name_edit.text = GameSettings.get_value("player", "name"))
@@ -46,6 +54,15 @@ func _input(event: InputEvent) -> void:
 	if visible and event.is_action_pressed("ui_cancel"):
 		_on_back()
 		get_viewport().set_input_as_handled()
+
+
+## Fills the host's level picker. Pass an empty array to hide it.
+func set_level_choices(names: Array, selected: int) -> void:
+	level_option.clear()
+	for n in names:
+		level_option.add_item(str(n))
+	level_option.selected = clampi(selected, 0, maxi(names.size() - 1, 0))
+	_level_choices = names.size()
 
 
 func show_connect(status := "") -> void:
@@ -79,6 +96,7 @@ func show_room(players: Array, local_id: int, is_host: bool, lobby_id := "") -> 
 	room_info_label.text = "STEAM LOBBY  /  %s  /  %d PLAYER%s" % [lobby_id if lobby_id != "" else "CONNECTING", players.size(), "" if players.size() == 1 else "S"]
 
 	start_button.visible = is_host
+	level_option.visible = is_host and _level_choices > 1
 	var can_start := players.size() >= min_players_to_start and all_ready
 	start_button.disabled = not can_start
 	if is_host:

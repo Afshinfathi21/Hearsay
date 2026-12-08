@@ -137,6 +137,8 @@ func _ready() -> void:
 	RoomGrid.setup(_gm, null, true)             # the library WITHOUT posts; posts are added below only where walls need them
 	if room_cells % 2 == 0:
 		push_error("room_cells must be odd so doors can be centred; got %d" % room_cells)
+	if NetPlayers.is_online():
+		seed_value = SteamLobby.level_seed   # same building on every machine
 	rng.seed = seed_value if seed_value != 0 else int(Time.get_ticks_usec())
 	if base_floor != null:
 		_sit_on_base_floor()

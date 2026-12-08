@@ -56,6 +56,9 @@ func _ready() -> void:
 		hud.inventory_bar.hide()   # item slots are not used in this level
 
 	seating.all_seated.connect(_on_all_seated)
+	if NetPlayers.is_online():
+		seating.expected_players = maxi(NetPlayers.slots.size(), 2)
+		NetPlayers.players_ready.connect(_on_net_players_ready, CONNECT_ONE_SHOT)
 	if hud != null:
 		hud.modal_opened.connect(func() -> void: _bid_panel.input_enabled = false)
 		hud.modal_closed.connect(func() -> void: _bid_panel.input_enabled = true)
@@ -78,6 +81,8 @@ func _process(delta: float) -> void:
 # ------------------------------------------------------------------ start
 
 func _on_all_seated() -> void:
+	if NetPlayers.is_online():
+		return   # online games are started by _start_online_match instead
 	var humans := seating.get_players()
 	if humans.is_empty():
 		return
@@ -86,21 +91,43 @@ func _on_all_seated() -> void:
 	var human_seat_idx := seating.seats.find(human.seat)
 
 	var list: Array[Dictionary] = [{"id": human_id, "name": "YOU", "is_bot": false, "seat": human_seat_idx, "personality": ""}]
+	_add_bots(list)
+	_prepare_table(list)
+
+	var match_node := AuctionMatch.new()
+	_attach_auction(match_node)
+	if not match_node.setup(list, config):
+		push_error("AuctionPresenter: could not start the match.")
+		return
+	_reset_pots()
+	_refresh_all()
+	match_node.start_rounds()
+
+
+## Fills the chairs nobody sits in with bots (up to bot_count).
+func _add_bots(list: Array[Dictionary]) -> void:
+	var taken: Array[int] = []
+	for p in list:
+		taken.append(int(p["seat"]))
 	var free: Array[int] = []
 	for i in seating.seats.size():
-		if i != human_seat_idx:
+		if not taken.has(i):
 			free.append(i)
 	var bots := mini(bot_count, free.size())
 	for b in bots:
-		var bot_id := human_id + 1 + b
-		list.append({"id": bot_id, "name": BOT_NAMES[b], "is_bot": true, "seat": free[b],
+		list.append({"id": BOT_ID_BASE + b, "name": BOT_NAMES[b], "is_bot": true, "seat": free[b],
 			"personality": BotBidder.PERSONALITIES[b % BotBidder.PERSONALITIES.size()]})
-		var avatar := BotAvatar.new()
-		add_child(avatar)
-		avatar.sit_on(seating.seats[free[b]], BOT_NAMES[b])
-		seating.seats[free[b]].take(avatar)
-		_avatars[bot_id] = avatar
+
+
+## Bot characters, seat bookkeeping and switching off unused pots. Same on every machine.
+func _prepare_table(list: Array[Dictionary]) -> void:
 	for p in list:
+		if bool(p["is_bot"]):
+			var avatar := BotAvatar.new()
+			add_child(avatar)
+			avatar.sit_on(seating.seats[p["seat"]], p["name"])
+			seating.seats[p["seat"]].take(avatar)
+			_avatars[p["id"]] = avatar
 		_seat_of_player[p["id"]] = p["seat"]
 
 	# Chairs and pots nobody uses are switched off.
@@ -114,7 +141,9 @@ func _on_all_seated() -> void:
 			if _glows[i]: _glows[i].visible = false
 			if i in _table_screens: (_table_screens[i] as ScreenDisplay).show_text("", "", "", Color.DIM_GRAY)
 
-	auction = AuctionMatch.new()
+
+func _attach_auction(match_node: AuctionMatch) -> void:
+	auction = match_node
 	add_child(auction)
 	auction.state_changed.connect(_on_state_changed)
 	auction.bid_locked.connect(_on_bid_locked)
@@ -123,15 +152,87 @@ func _on_all_seated() -> void:
 	auction.acid_applied.connect(_on_acid_applied)
 	auction.player_eliminated.connect(_on_player_eliminated)
 	auction.game_finished.connect(_on_game_finished)
-	if not auction.setup(list, config):
-		push_error("AuctionPresenter: could not start the match.")
-		return
+
+
+func _reset_pots() -> void:
 	for i in _pots.size():
 		if _pots[i] and _pots[i].visible:
 			_pots[i].reset()
 			_pots[i].set_danger(0)
+
+
+# ------------------------------------------------------------------ online
+
+const BOT_ID_BASE := 10
+
+var _net: AuctionNet
+
+
+## Everyone is in the level and placed (NetPlayers). Seat each person at the chair next to
+## their spawn point, then the host starts the match once every client is ready.
+func _on_net_players_ready() -> void:
+	human_id = multiplayer.get_unique_id()
+	var seat_of_peer: Dictionary = {}
+	for id: int in NetPlayers.slots:
+		seat_of_peer[id] = _seat_for_slot(int(NetPlayers.slots[id]))
+		if id == human_id:
+			seating.sit_player_at(NetPlayers.local_player(), seat_of_peer[id])
+		elif NetPlayers.remotes.has(id):
+			seating.occupy_seat(NetPlayers.remotes[id], seat_of_peer[id])
+
+	_net = AuctionNet.new()
+	_net.name = "AuctionNet"   # RPCs find the node by this path on every machine
+	add_child(_net)
+	if multiplayer.is_server():
+		_net.everyone_ready.connect(_start_online_match.bind(seat_of_peer), CONNECT_ONE_SHOT)
+		_net.check_everyone_ready()
+	else:
+		_net.setup_received.connect(_on_net_setup, CONNECT_ONE_SHOT)
+
+
+## Spawn marker "Spawn_East" -> chair "Seat_E".
+func _seat_for_slot(slot: int) -> int:
+	if slot < NetPlayers.spawn_names.size():
+		var letter := String(NetPlayers.spawn_names[slot]).trim_prefix("Spawn_").left(1)
+		for i in seating.seats.size():
+			if seating.seats[i].name == "Seat_" + letter:
+				return i
+	return slot % maxi(seating.seats.size(), 1)
+
+
+func _start_online_match(seat_of_peer: Dictionary) -> void:
+	var ids: Array = seat_of_peer.keys()
+	ids.sort()
+	var list: Array[Dictionary] = []
+	for id: int in ids:
+		list.append({"id": id, "name": str(NetPlayers.names.get(id, "PLAYER")).to_upper(),
+			"is_bot": false, "seat": seat_of_peer[id], "personality": ""})
+	_add_bots(list)
+	_prepare_table(list)
+
+	var match_node := AuctionMatch.new()
+	_attach_auction(match_node)
+	if not match_node.setup(list, config):
+		push_error("AuctionPresenter: could not start the online match.")
+		return
+	_net.start_host(match_node, list)
+	_reset_pots()
 	_refresh_all()
-	auction.start_rounds()
+	match_node.start_rounds()
+
+
+func _on_net_setup(player_list: Array) -> void:
+	var list: Array[Dictionary] = []
+	for p in player_list:
+		list.append(p)
+	_prepare_table(list)
+	var mirror := AuctionMirror.new()
+	mirror.net = _net
+	mirror.setup_mirror(list, config, human_id)
+	_attach_auction(mirror)
+	_net.match_node = mirror
+	_reset_pots()
+	_refresh_all()
 
 
 # ------------------------------------------------------------------ match events

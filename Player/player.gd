@@ -63,6 +63,9 @@ var _pitch : float = 0.0
 ## cannot walk or jump, but can still look around.
 var seated : bool = false
 var seat : Node3D = null
+## Set by NetPlayers BEFORE the node enters the tree, for another person's player.
+## A remote player has no input, camera or physics of its own; NetPlayers moves it.
+var remote_controlled : bool = false
 var _seat_yaw : float = 0.0           # head yaw (local) that looks straight at the table
 var _seat_face_yaw : float = 0.0      # world yaw of the direction the seated body faces
 var _seat_position := Vector3.ZERO
@@ -75,6 +78,10 @@ var _camera: Camera3D
 
 
 func _ready() -> void:
+	if remote_controlled:
+		_find_model()
+		_setup_remote()
+		return
 	add_to_group("player")
 	Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
 	_ensure_toggle_action()
@@ -82,6 +89,20 @@ func _ready() -> void:
 	_first_person = start_first_person
 	_cam_dist = 0.0 if _first_person else camera_distance
 	_setup_camera()
+
+
+## Strips everything that only the local player needs (camera, crosshair, hit-scan).
+func _setup_remote() -> void:
+	add_to_group("remote_player")
+	for n in find_children("*", "Camera3D", true, false):
+		n.queue_free()
+	for n in find_children("*", "SpringArm3D", true, false):
+		n.queue_free()
+	for n in find_children("*", "Control", true, false):
+		(n as Control).visible = false
+	var hit := find_children("HitScan", "", true, false)
+	for n in hit:
+		n.queue_free()
 
 
 ## Creates the "toggle_camera" action (key V) if it isn't in Project Settings > Input Map.
@@ -170,6 +191,8 @@ func _setting(key: String, fallback: Variant) -> Variant:
 
 
 func _unhandled_input(event: InputEvent) -> void:
+	if remote_controlled:
+		return
 	if event is InputEventMouseMotion and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED:
 		# Applied immediately, so no mouse movement is lost between physics frames.
 		var sensitivity: float = _setting("mouse_sensitivity", mouse_sensitivity)
@@ -194,6 +217,8 @@ func _unhandled_input(event: InputEvent) -> void:
 
 
 func _physics_process(delta: float) -> void:
+	if remote_controlled:
+		return
 	if seated:
 		# Glued to the chair: no gravity, no walking. Only the camera and the body turn.
 		velocity = Vector3.ZERO

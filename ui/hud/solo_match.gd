@@ -58,7 +58,14 @@ func _ready() -> void:
 		rec.door.passage_rejected.connect(_on_door_passage_rejected)
 	generator.room_entered.connect(_on_room_entered)
 	generator.exit_reached.connect(_on_exit_reached)
-	hud.victory_continue.connect(func() -> void: get_tree().change_scene_to_file("res://Levels/Balance Scale/auction_chamber.tscn"))
+	if NetPlayers.is_online():
+		# Online this level is a race through the same building; each player runs their own points.
+		NetPlayers.announcement.connect(func(text: String) -> void: hud.notify({"type": "info", "title": text, "detail": ""}))
+		hud.victory_continue.connect(func() -> void:
+			SteamSession.close()
+			get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn"))
+	else:
+		hud.victory_continue.connect(func() -> void: get_tree().change_scene_to_file("res://Levels/Balance Scale/auction_chamber.tscn"))
 	hud.item_use_requested.connect(_on_item_use_requested)
 	_current_room = generator.rooms.get(generator.start_room)
 	_setup_minigames()
@@ -216,6 +223,7 @@ func _on_exit_reached(body: Node3D) -> void:
 	if body != player or _eliminated or _finished:
 		return
 	_finished = true
+	NetPlayers.announce("%s REACHED THE EXIT" % (SteamManager.persona_name.to_upper() if SteamManager.persona_name != "" else "A PLAYER"))
 	var seconds: int = (Time.get_ticks_msec() - _start_msec) / 1000
 	hud.show_victory({
 		"points": _points, "place": 1, "total_players": 1, "can_spectate": false,
