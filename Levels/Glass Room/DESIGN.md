@@ -619,3 +619,70 @@ Rendered with a normal game field of view (70 degrees) at 1280 x 720, software r
 * Walking while crouched slides the feet; a crouched character keeps the standing collision capsule.
 * Elbow and shoulder limits are minimal; extreme poses can make sleeves intersect the torso.
 * Not started: networking, the level itself, secrets and guessing, scoring, voice, audio, modifiers (milestones M5 to M10).
+
+---
+
+## 18. Stage 2 progress: the environment (milestone M5)
+
+Try it: open `Levels/Glass Room/Scenes/glass_room.tscn` and press F6 (you spawn in the observation room; a mannequin
+stands in the performer zone).
+
+| Part | Files | Notes |
+|---|---|---|
+| Greybox rooms, glass, doors, markers | `Scripts/glass_room_environment.gd`, `Scenes/glass_room.tscn` | built in code from constants (section 1.1 sizes); markers: performer spawn, observer spawns, transit points, zone rectangles |
+| Stage surface | `assets/glass_room/materials/grid_wall.gdshader` | matte mid-grey with a faint grid |
+| Audio buses | `Scripts/glass_room_audio.gd` | `GlassObservation`, `GlassPerformer`, `GlassThroughGlass` (low-pass 600 Hz, -10 dB, into observation); no route from observers to the performer |
+| Tests | `tests/glass_room_environment_test.gd` | 33 checks, including 4212 visibility rays |
+
+Measured (acceptance for M5): from every point of the standing zone (0.5 m grid, standing and crouched eyes), rays to
+the performer's feet, hip, chest and raised-hand positions over the whole performer zone are blocked by nothing but the
+glass.
+
+Difference from section 1.1: the **standing zone spans the glass width (6 m), not the room width (8 m).** From the
+0.5 m strips beside the glass, close to it, the performer room's side walls hide the far corners of the performer zone.
+Players can still walk there; it is only where spawns and later observer hints are placed.
+
+Doors follow D14: closed set dressing plus transit points for fade/teleport. Not yet: a vestibule, final lighting
+through real glass on hardware (repeat the hand-legibility check of 17.4 here).
+
+---
+
+## 19. Stage 2 progress: secrets and guessing (milestone M6)
+
+| Part | Files |
+|---|---|
+| Config (all timings and rule numbers) | `Scripts/glass_room_config.gd`, `Data/glass_room_config.tres` |
+| Secret and library (load, validate, pick) | `Scripts/glass_secret.gd`, `Scripts/glass_secret_library.gd`, `Data/secrets.json` |
+| Matching (D5: free text + concept groups) | `Scripts/guess_matcher.gd` |
+| Per-round guess record (limits, closing time, grace, team mode, performer confirm, ticker) | `Scripts/guess_book.gd` |
+| Tests | `tests/glass_room_secrets_test.gd` (56 checks) |
+
+Selection: no repeats within a match (repeats allowed again only when the filtered deck runs out), a different category
+from the previous round when possible, deterministic for a seed. Every shipped secret matches its own text and no
+secret is matched by another secret's text (tested). Repeating an earlier guess is rejected without using a guess.
+Performer confirm (D5 fallback) is off by default. Format: `Data/README.md`. Host-side only; nothing here sends data.
+
+---
+
+## 20. Stage 2 progress: the round state machine (milestone M7, no network)
+
+| Part | Files |
+|---|---|
+| State machine (section 3, all 11 states plus SOLVED, ABORTED, ABANDONED) | `Scripts/glass_room_match.gd` (`GlassRoomMatch`) |
+| Scoring (section 9 hybrid) | `Scripts/glass_room_scoring.gd` |
+| Offline bots | `Scripts/glass_room_bot.gd` |
+| Tests | `tests/glass_room_match_test.gd` (46 checks) |
+
+* Time moves only through `advance(delta)` (fake clock); timer transitions keep their overshoot, so an unsolved round
+  lasts exactly setup + transit + prepare + performance + closed + reveal + scoring + transit.
+* All output leaves through one signal, `message(target, kind, data)`: `ALL` or one peer. Kinds: `round_state`,
+  `secret_assigned` (performer only), `guess_result` (guesser only: result code and guesses left), `guess_ticker`
+  (performer only, per config), `observer_solved`, `box_locking`, `idle_nudge` (performer only), `reveal`, `scores`,
+  `round_aborted`, `player_left`, `match_summary`. M8 maps these to RPCs.
+* `round_state` carries only state, round, performer, category, difficulty and time left.
+* Covered edge cases: 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15. Joining is only possible while loading; a loading
+  timeout drops players who never get ready.
+* New config values: `load_timeout` (30 s), `round_setup_time` (2 s), `abort_notice_time` (3 s).
+* Team mode scoring: a correct team answer gives every observer the first-correct points.
+* Bots peek at the host's secret to "guess well"; they exist only for offline play and tests.
+* Result for the shared layer (D10): `result()` returns points per player, eliminated ids and the end reason.

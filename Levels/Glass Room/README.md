@@ -4,7 +4,7 @@ A multiplayer pantomime level. One player (the performer) stands alone in a lit 
 acts out a secret concept using only their body. The other players (the observers) watch
 through a large glass wall, discuss by voice, and submit guesses.
 
-**Status: design only (Stage 1). No gameplay code exists yet.**
+**Status: Stage 2. Gesture system (M1–M4) and environment (M5) built; see DESIGN.md sections 17 and 18.**
 Read [`DESIGN.md`](DESIGN.md) for the complete design, architecture and roadmap.
 
 ## What lives here
