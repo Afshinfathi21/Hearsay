@@ -7,7 +7,6 @@ extends Node
 @export_file("*.tscn") var level_path := ""
 @export var menus: MenuRoot
 
-var _players: Array[Dictionary] = []  # local test lobby only
 var _level_index := 0
 
 ## Balance Scale and Glass Room have full online rules; The Exit Room is a race through the same building.
@@ -32,6 +31,10 @@ func _ready() -> void:
 	SteamLobby.lobby_failed.connect(_on_lobby_failed)
 	SteamLobby.lobby_left.connect(menus.show_lobby_connect)
 	SteamLobby.match_starting.connect(_on_match_starting)
+	LocalLobby.lobby_changed.connect(_on_lobby_changed)
+	LocalLobby.lobby_failed.connect(_on_lobby_failed)
+	LocalLobby.lobby_left.connect(menus.show_lobby_connect)
+	LocalLobby.match_starting.connect(_on_match_starting)
 	SteamSession.session_failed.connect(_on_lobby_failed)
 
 
@@ -50,28 +53,29 @@ func _on_host(player_name: String) -> void:
 		menus.set_lobby_status("CREATING STEAM LOBBY...")
 		SteamLobby.host()
 		return
-	_players = [{"id": 1, "name": player_name, "ready": false, "host": true, "ping": -1}]
-	_show_local_room()
-	menus.set_lobby_status("LOCAL TEST LOBBY — STEAM IS NOT REQUIRED")
+	# No Steam: host a LAN / same-PC test lobby (also fine for playing alone).
+	LocalLobby.host(player_name)
 
 
-func _on_join(_player_name: String, lobby_id: String) -> void:
-	if not _use_steam():
-		menus.set_lobby_status("STEAM EXTENSION NOT FOUND, CANNOT JOIN", true)
+func _on_join(player_name: String, lobby_id: String) -> void:
+	if _use_steam():
+		if not lobby_id.is_valid_int():
+			menus.set_lobby_status("ENTER A STEAM LOBBY ID", true)
+			return
+		menus.set_lobby_busy(true)
+		menus.set_lobby_status("JOINING STEAM LOBBY...")
+		SteamLobby.join(lobby_id.to_int())
 		return
 	menus.set_lobby_busy(true)
-	menus.set_lobby_status("JOINING STEAM LOBBY...")
-	SteamLobby.join(lobby_id.to_int())
+	menus.set_lobby_status("CONNECTING...")
+	LocalLobby.join(player_name, lobby_id)   # empty = this PC
 
 
 func _on_ready_toggled(is_ready: bool) -> void:
 	if _use_steam():
 		SteamLobby.set_ready(is_ready)
-		return
-	if _players.is_empty():
-		return
-	_players[0]["ready"] = is_ready
-	_show_local_room()
+	else:
+		LocalLobby.set_ready(is_ready)
 
 
 func _on_start() -> void:
@@ -81,14 +85,12 @@ func _on_start() -> void:
 		# the level through the lobby.
 		if SteamSession.host_match():
 			SteamLobby.start_match(_selected_level())
-		return
-	if _players.is_empty() or not _players[0].get("ready", false):
-		return
-	_load_level(_selected_level())
+	else:
+		LocalLobby.start_match(_selected_level())
 
 
 func _on_match_starting(path: String) -> void:
-	if SteamLobby.is_host():
+	if LocalLobby.active or SteamLobby.is_host():
 		_load_level(path)
 		return
 	menus.show_loading("CONNECTING TO HOST")
@@ -101,23 +103,20 @@ func _on_match_starting(path: String) -> void:
 func _on_leave_lobby() -> void:
 	if _use_steam():
 		SteamLobby.leave()
-		return
-	_players.clear()
-	menus.show_lobby_connect()
+	else:
+		LocalLobby.leave()
+		menus.show_lobby_connect()
 
 
 func _on_lobby_changed(players: Array, lobby_id: String, is_host: bool) -> void:
 	menus.set_lobby_busy(false)
-	menus.show_lobby_room(players, SteamManager.steam_id, is_host, lobby_id)
+	var my_id := multiplayer.get_unique_id() if LocalLobby.active else SteamManager.steam_id
+	menus.show_lobby_room(players, my_id, is_host, lobby_id)
 
 
 func _on_lobby_failed(reason: String) -> void:
 	menus.set_lobby_busy(false)
 	menus.set_lobby_status(reason, true)
-
-
-func _show_local_room() -> void:
-	menus.show_lobby_room(_players, 1, true, "LOCAL TEST")
 
 
 func _load_level(path: String) -> void:

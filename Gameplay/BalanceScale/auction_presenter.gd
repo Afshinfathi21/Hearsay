@@ -411,6 +411,8 @@ func _refresh_all() -> void:
 	if auction == null:
 		return
 	var view := auction.public_view()
+	if view.is_empty():
+		return   # a client's mirror has nothing until the host's first update arrives
 	_board.update_view(view, human_id)
 	_push_hud(view)
 	_refresh_timer_displays()
@@ -433,7 +435,7 @@ func _push_hud(view: Dictionary) -> void:
 
 
 func _refresh_timer_displays() -> void:
-	if auction == null:
+	if auction == null or auction.public_view().is_empty():
 		return
 	if _bid_panel.is_open() and not _bid_panel.locked:
 		_bid_panel.set_time(auction.time_left, auction.time_total)

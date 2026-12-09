@@ -119,8 +119,8 @@ func set_status(text: String, is_error := false) -> void:
 
 func _on_join_pressed() -> void:
 	var lobby_id := lobby_id_edit.text.strip_edges()
-	if lobby_id.is_empty() or not lobby_id.is_valid_int():
-		set_status("ENTER A VALID STEAM LOBBY ID", true)
+	if not lobby_id.is_empty() and not lobby_id.is_valid_int() and not lobby_id.is_valid_ip_address():
+		set_status("ENTER A STEAM LOBBY ID OR AN IP ADDRESS", true)
 		return
 	join_requested.emit(_player_name(), lobby_id)
 

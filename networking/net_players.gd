@@ -80,7 +80,9 @@ func _reset() -> void:
 
 
 func _report_loaded() -> void:
-	var my_name := SteamManager.persona_name if SteamManager.persona_name != "" else "Player"
+	var my_name := SteamManager.persona_name
+	if my_name == "":
+		my_name = LocalLobby.my_name if LocalLobby.my_name != "" else "Player"
 	if multiplayer.is_server():
 		_mark_loaded(1, my_name)
 	else:
