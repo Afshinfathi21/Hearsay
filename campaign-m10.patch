@@ -1,0 +1,899 @@
+From 80731ca50e22069b0fe867de234d1fe124f97d3f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 09:54:43 +0000
+Subject: [PATCH] Campaign: shared 100 points, random level order, rules
+ screen, level boards, screen text fit, Exit Room finish fix
+
+---
+ Gameplay/BalanceScale/auction_match.gd      |   5 +-
+ Gameplay/BalanceScale/auction_mirror.gd     |   2 +-
+ Gameplay/BalanceScale/auction_presenter.gd  |   6 +-
+ Gameplay/BalanceScale/balance_scale_game.gd |   5 +-
+ Gameplay/BalanceScale/screen_display.gd     |  33 +-
+ Gameplay/level_describer.gd                 | 197 ++++++++++++
+ Levels/Glass Room/Scripts/glass_room_net.gd |  15 +-
+ Levels/The Exit Room/BaseLevel.tscn         |   9 +-
+ Levels/The Exit Room/building_generator.gd  |   7 +
+ networking/campaign.gd                      | 331 ++++++++++++++++++++
+ networking/net_players.gd                   |  19 ++
+ project.godot                               |   1 +
+ ui/hud/solo_match.gd                        |   9 +-
+ ui/menus/start_scene.gd                     |   6 +-
+ 14 files changed, 622 insertions(+), 23 deletions(-)
+ create mode 100644 Gameplay/level_describer.gd
+ create mode 100644 networking/campaign.gd
+
+diff --git a/Gameplay/BalanceScale/auction_match.gd b/Gameplay/BalanceScale/auction_match.gd
+index de22883..de5ea93 100644
+--- a/Gameplay/BalanceScale/auction_match.gd
++++ b/Gameplay/BalanceScale/auction_match.gd
+@@ -60,10 +60,13 @@ func setup(player_list: Array[Dictionary], cfg: BalanceScaleConfig = null) -> bo
+ 		config = cfg
+ 	players = player_list.duplicate()
+ 	var ids: Array[int] = []
++	var starting: Dictionary = {}
+ 	for p in players:
+ 		ids.append(int(p["id"]))
++		if p.has("points"):
++			starting[int(p["id"])] = int(p["points"])
+ 	game = BalanceScaleGame.new()
+-	if not game.setup_with_config(ids, config):
++	if not game.setup_with_config(ids, config, starting):
+ 		return false
+ 	game.rng.seed = rng.randi()
+ 	_set_state(S.SEATING, 0.0)
+diff --git a/Gameplay/BalanceScale/auction_mirror.gd b/Gameplay/BalanceScale/auction_mirror.gd
+index c9b7152..b6a6356 100644
+--- a/Gameplay/BalanceScale/auction_mirror.gd
++++ b/Gameplay/BalanceScale/auction_mirror.gd
+@@ -22,7 +22,7 @@ func setup_mirror(player_list: Array[Dictionary], cfg: BalanceScaleConfig, my_id
+ 	game.round_number = 0
+ 	for p in players:
+ 		var id: int = p["id"]
+-		game.points[id] = cfg.start_points
++		game.points[id] = int(p.get("points", cfg.start_points))
+ 		game.acid[id] = 0
+ 		game.eliminated[id] = false
+ 	state = S.SEATING
+diff --git a/Gameplay/BalanceScale/auction_presenter.gd b/Gameplay/BalanceScale/auction_presenter.gd
+index ea836a6..0496ea2 100644
+--- a/Gameplay/BalanceScale/auction_presenter.gd
++++ b/Gameplay/BalanceScale/auction_presenter.gd
+@@ -206,7 +206,8 @@ func _start_online_match(seat_of_peer: Dictionary) -> void:
+ 	var list: Array[Dictionary] = []
+ 	for id: int in ids:
+ 		list.append({"id": id, "name": str(NetPlayers.names.get(id, "PLAYER")).to_upper(),
+-			"is_bot": false, "seat": seat_of_peer[id], "personality": ""})
++			"is_bot": false, "seat": seat_of_peer[id], "personality": "",
++			"points": Campaign.points_of(id) if Campaign.active else config.start_points})
+ 	_add_bots(list)
+ 	_prepare_table(list)
+ 
+@@ -373,6 +374,9 @@ func _on_player_eliminated(id: int, reason: String) -> void:
+ 
+ 
+ func _on_game_finished(winner_id: int) -> void:
++	if Campaign.active and auction != null and auction.game != null:
++		var mine := int(auction.game.points.get(human_id, 0))
++		Campaign.report_done(maxi(mine, 0), bool(auction.game.eliminated.get(human_id, false)))
+ 	_bid_panel.close()
+ 	_sfx.play("gameover" if winner_id != human_id else "win")
+ 	seating.end_game()
+diff --git a/Gameplay/BalanceScale/balance_scale_game.gd b/Gameplay/BalanceScale/balance_scale_game.gd
+index fff1b4e..3b22ed9 100644
+--- a/Gameplay/BalanceScale/balance_scale_game.gd
++++ b/Gameplay/BalanceScale/balance_scale_game.gd
+@@ -42,7 +42,8 @@ func setup(player_ids: Array[int], starting_points: int, max_pot_capacity: int)
+ 	return setup_with_config(player_ids, cfg)
+ 
+ 
+-func setup_with_config(player_ids: Array[int], cfg: BalanceScaleConfig) -> bool:
++## `starting: {player_id: points}` overrides cfg.start_points per player (points carried over from earlier levels).
++func setup_with_config(player_ids: Array[int], cfg: BalanceScaleConfig, starting: Dictionary = {}) -> bool:
+ 	if state != State.NOT_STARTED or player_ids.size() < 2 or cfg == null:
+ 		return false
+ 	if cfg.start_points < 0 or cfg.capacity <= 0:
+@@ -57,7 +58,7 @@ func setup_with_config(player_ids: Array[int], cfg: BalanceScaleConfig) -> bool:
+ 	config = cfg
+ 	pot_capacity = cfg.capacity
+ 	for player_id in player_ids:
+-		points[player_id] = cfg.start_points
++		points[player_id] = int(starting.get(player_id, cfg.start_points))
+ 		acid[player_id] = 0
+ 		eliminated[player_id] = false
+ 
+diff --git a/Gameplay/BalanceScale/screen_display.gd b/Gameplay/BalanceScale/screen_display.gd
+index 4d0274e..768046e 100644
+--- a/Gameplay/BalanceScale/screen_display.gd
++++ b/Gameplay/BalanceScale/screen_display.gd
+@@ -8,6 +8,9 @@ var _top: Label
+ var _big: Label
+ var _bottom: Label
+ var _bg: ColorRect
++var _content_w := 0.0
++var _slot_h := 0.0
++var _max_sizes: Array[int] = [0, 0, 0]
+ 
+ 
+ ## `quarter_turns`: rotate the content by 90 degrees steps (clockwise, negative = anticlockwise),
+@@ -41,9 +44,12 @@ func attach(mesh: MeshInstance3D, size: Vector2i, quarter_turns: int = 0) -> voi
+ 	box.alignment = BoxContainer.ALIGNMENT_CENTER
+ 	content.add_child(box)
+ 	var h := content_size.y
+-	_top = _label(box, int(h * 0.16))
+-	_big = _label(box, int(h * 0.46))
+-	_bottom = _label(box, int(h * 0.16))
++	_content_w = content_size.x * 0.94
++	_slot_h = h / 3.0 * 0.96          # the three labels share the height equally
++	_max_sizes = [int(h * 0.16), int(h * 0.30), int(h * 0.16)]
++	_top = _label(box, _max_sizes[0])
++	_big = _label(box, _max_sizes[1])
++	_bottom = _label(box, _max_sizes[2])
+ 
+ 	var mat := StandardMaterial3D.new()
+ 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+@@ -52,15 +58,30 @@ func attach(mesh: MeshInstance3D, size: Vector2i, quarter_turns: int = 0) -> voi
+ 
+ 
+ func show_text(top: String, big: String, bottom: String, color: Color = Color(0.9, 0.95, 1.0), background: Color = Color(0.02, 0.03, 0.04)) -> void:
+-	_top.text = top
+-	_big.text = big
+-	_bottom.text = bottom
++	_fit(_top, top, _max_sizes[0])
++	_fit(_big, big, _max_sizes[1])
++	_fit(_bottom, bottom, _max_sizes[2])
+ 	_big.add_theme_color_override("font_color", color)
+ 	_top.add_theme_color_override("font_color", color.darkened(0.25))
+ 	_bottom.add_theme_color_override("font_color", color.darkened(0.25))
+ 	_bg.color = background
+ 
+ 
++## Wraps the text and shrinks the font until it fits its slot completely.
++func _fit(label: Label, text: String, max_size: int) -> void:
++	label.text = text
++	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
++	label.custom_minimum_size = Vector2(_content_w, 0.0)
++	var font := label.get_theme_default_font()
++	var size := maxi(max_size, 10)
++	while size > 8 and text != "":
++		var area := font.get_multiline_string_size(text, HORIZONTAL_ALIGNMENT_CENTER, _content_w, size)
++		if area.y <= _slot_h and area.x <= _content_w + 1.0:
++			break
++		size -= 2
++	label.add_theme_font_size_override("font_size", size)
++
++
+ ## All text currently on the screen (used by tests to prove nothing secret is shown).
+ func get_text() -> String:
+ 	return "%s %s %s" % [_top.text, _big.text, _bottom.text]
+diff --git a/Gameplay/level_describer.gd b/Gameplay/level_describer.gd
+new file mode 100644
+index 0000000..2a3b05c
+--- /dev/null
++++ b/Gameplay/level_describer.gd
+@@ -0,0 +1,197 @@
++class_name LevelDescriber
++extends Node3D
++## A framed board on a wall: the level's name, what it is about, and a top-down floor plan.
++## The plan is drawn from the level's own colliders, so it also works for the generated Exit Room:
++##   dark = nothing, grey = floor, white = wall/door, green dot = where you started.
++## The board is only a local visual: every player hangs their own.
++
++const GRID := 64
++const PLAN_PIXELS := 384
++const PLAN_METERS := 1.5
++const WALL_RAY_HEIGHT := 1.0
++
++const COLOR_VOID := Color(0.06, 0.07, 0.09)
++const COLOR_FLOOR := Color(0.32, 0.36, 0.43)
++const COLOR_WALL := Color(0.96, 0.96, 0.99)
++const COLOR_YOU := Color(0.2, 1.0, 0.35)
++
++
++func build(level: Node3D, title: String, body: String) -> void:
++	# let the physics server register the level's colliders first
++	for i in 3:
++		await get_tree().physics_frame
++	var cam := get_viewport().get_camera_3d()
++	var player := get_tree().get_first_node_in_group("player") as Node3D
++	if cam == null or player == null:
++		return
++	var space := level.get_world_3d().direct_space_state
++	var exclude := _body_rids()
++
++	var placement := _pick_wall(space, cam, exclude)
++	var plan := _draw_plan(space, level, player.global_position, exclude)
++	_make_board(placement, plan, title, body)
++
++
++# ------------------------------------------------------------------ where to hang it
++
++func _pick_wall(space: PhysicsDirectSpaceState3D, cam: Camera3D, exclude: Array[RID]) -> Transform3D:
++	var origin := cam.global_position
++	var forward := -cam.global_transform.basis.z
++	forward.y = 0.0
++	forward = forward.normalized() if forward.length() > 0.01 else Vector3.FORWARD
++
++	var best_score := -1.0
++	var best_pos := Vector3.ZERO
++	var best_normal := Vector3.ZERO
++	for k in 16:
++		var dir := Vector3.FORWARD.rotated(Vector3.UP, TAU * k / 16.0)
++		var query := PhysicsRayQueryParameters3D.create(origin, origin + dir * 10.0)
++		query.exclude = exclude
++		var hit := space.intersect_ray(query)
++		if hit.is_empty() or absf(hit["normal"].y) > 0.4:
++			continue
++		var dist: float = origin.distance_to(hit["position"])
++		if dist < 2.2:
++			continue
++		var score := minf(dist, 9.0) + 4.0 * maxf(dir.dot(forward), 0.0)
++		if score > best_score:
++			best_score = score
++			best_pos = hit["position"]
++			best_normal = hit["normal"]
++
++	if best_score < 0.0:
++		# no suitable wall: a free-standing board in front of the player, turned towards them
++		best_normal = -forward
++		best_pos = origin + forward * 3.0
++	best_normal.y = 0.0
++	best_normal = best_normal.normalized()
++	var basis := Basis.looking_at(-best_normal, Vector3.UP)   # the board's front (+Z) faces away from the wall
++	return Transform3D(basis, best_pos + best_normal * 0.04)
++
++
++func _body_rids() -> Array[RID]:
++	var rids: Array[RID] = []
++	for group in ["player", "remote_player"]:
++		for n in get_tree().get_nodes_in_group(group):
++			if n is CollisionObject3D:
++				rids.append((n as CollisionObject3D).get_rid())
++	return rids
++
++
++# ------------------------------------------------------------------ the floor plan
++
++func _draw_plan(space: PhysicsDirectSpaceState3D, level: Node3D, you: Vector3, exclude: Array[RID]) -> ImageTexture:
++	var area := _level_area(level, you)
++	var cell := maxf(area.size.x, area.size.y) / GRID
++	var img := Image.create_empty(GRID, GRID, false, Image.FORMAT_RGBA8)
++	img.fill(COLOR_VOID)
++
++	for gz in GRID:
++		for gx in GRID:
++			var x := area.position.x + (gx + 0.5) * cell
++			var z := area.position.y + (gz + 0.5) * cell
++			var color := COLOR_VOID
++			var down := PhysicsRayQueryParameters3D.create(Vector3(x, 1.2, z), Vector3(x, -1.8, z))
++			down.exclude = exclude
++			if not space.intersect_ray(down).is_empty():
++				color = COLOR_FLOOR
++			if _wall_in_cell(space, x, z, cell, exclude):
++				color = COLOR_WALL
++			img.set_pixel(gx, gz, color)
++
++	var yx := clampi(int((you.x - area.position.x) / cell), 1, GRID - 2)
++	var yz := clampi(int((you.z - area.position.y) / cell), 1, GRID - 2)
++	for dz in range(-1, 2):
++		for dx in range(-1, 2):
++			img.set_pixel(yx + dx, yz + dz, COLOR_YOU)
++
++	img.resize(PLAN_PIXELS, PLAN_PIXELS, Image.INTERPOLATE_NEAREST)
++	return ImageTexture.create_from_image(img)
++
++
++func _wall_in_cell(space: PhysicsDirectSpaceState3D, x: float, z: float, cell: float, exclude: Array[RID]) -> bool:
++	var h := cell * 0.5
++	for ends in [[Vector3(x - h, WALL_RAY_HEIGHT, z), Vector3(x + h, WALL_RAY_HEIGHT, z)],
++			[Vector3(x, WALL_RAY_HEIGHT, z - h), Vector3(x, WALL_RAY_HEIGHT, z + h)]]:
++		var q := PhysicsRayQueryParameters3D.create(ends[0], ends[1])
++		q.exclude = exclude
++		if not space.intersect_ray(q).is_empty():
++			return true
++	return false
++
++
++## Square area (x, z) covering the level's geometry; falls back to 40 m around the player.
++func _level_area(level: Node3D, you: Vector3) -> Rect2:
++	var have := false
++	var box := AABB()
++	for n in level.find_children("*", "VisualInstance3D", true, false):
++		var vi := n as VisualInstance3D
++		if vi is Light3D or not vi.is_visible_in_tree():
++			continue
++		var a := vi.global_transform * vi.get_aabb()
++		if a.size.x > 150.0 or a.size.z > 150.0 or a.size.x < 0.01:
++			continue   # skip huge ground planes and empty boxes
++		box = a if not have else box.merge(a)
++		have = true
++	var centre := Vector2(you.x, you.z)
++	var half := 20.0
++	if have:
++		centre = Vector2(box.get_center().x, box.get_center().z)
++		half = clampf(maxf(box.size.x, box.size.z) * 0.5 + 2.0, 12.0, 70.0)
++	return Rect2(centre - Vector2(half, half), Vector2(half, half) * 2.0)
++
++
++# ------------------------------------------------------------------ the board itself
++
++func _make_board(placement: Transform3D, plan: ImageTexture, title: String, body: String) -> void:
++	var root := Node3D.new()
++	root.name = "Board"
++	add_child(root)
++	root.global_transform = placement
++
++	var frame := MeshInstance3D.new()
++	frame.mesh = _box(Vector3(3.3, 1.95, 0.06), Color(0.30, 0.20, 0.12))
++	frame.position.z = 0.03
++	root.add_child(frame)
++	var backing := MeshInstance3D.new()
++	backing.mesh = _box(Vector3(3.14, 1.79, 0.02), Color(0.04, 0.05, 0.07))
++	backing.position.z = 0.065
++	root.add_child(backing)
++
++	var sprite := Sprite3D.new()
++	sprite.texture = plan
++	sprite.pixel_size = PLAN_METERS / PLAN_PIXELS
++	sprite.shaded = false
++	sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
++	sprite.position = Vector3(-0.8, 0.02, 0.08)
++	root.add_child(sprite)
++
++	root.add_child(_label("FLOOR PLAN   (GREEN = YOU)", 20, Vector3(-0.8, -0.82, 0.08), 700, HORIZONTAL_ALIGNMENT_CENTER, Color(0.7, 0.75, 0.85)))
++	root.add_child(_label(title, 52, Vector3(0.08, 0.86, 0.08), 900, HORIZONTAL_ALIGNMENT_LEFT, Color(1.0, 0.82, 0.35)))
++	root.add_child(_label(body, 28, Vector3(0.08, 0.66, 0.08), 900, HORIZONTAL_ALIGNMENT_LEFT, Color(0.92, 0.94, 0.98)))
++
++
++func _box(size: Vector3, color: Color) -> BoxMesh:
++	var m := BoxMesh.new()
++	m.size = size
++	var mat := StandardMaterial3D.new()
++	mat.albedo_color = color
++	m.material = mat
++	return m
++
++
++func _label(text: String, font_size: int, pos: Vector3, width_px: int, align: int, color: Color) -> Label3D:
++	var l := Label3D.new()
++	l.text = text
++	l.font_size = font_size
++	l.pixel_size = 0.0016
++	l.width = width_px
++	l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
++	l.horizontal_alignment = align as HorizontalAlignment
++	l.vertical_alignment = VERTICAL_ALIGNMENT_TOP
++	l.shaded = false
++	l.double_sided = false
++	l.modulate = color
++	l.outline_size = 4
++	l.position = pos
++	return l
+diff --git a/Levels/Glass Room/Scripts/glass_room_net.gd b/Levels/Glass Room/Scripts/glass_room_net.gd
+index 02b0db2..c76b4ae 100644
+--- a/Levels/Glass Room/Scripts/glass_room_net.gd	
++++ b/Levels/Glass Room/Scripts/glass_room_net.gd	
+@@ -159,11 +159,16 @@ func _handle(kind: String, data: Dictionary) -> void:
+ 		"match_summary":
+ 			_center.text = _scores_text("FINAL SCORES", data["total"])
+ 			_center.visible = true
+-			_back_button.visible = true
+-			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+-			var me := NetPlayers.local_player()
+-			if me != null:
+-				me.input_blocked = true
++			if Campaign.active:
++				var gained := int(data["total"].get(multiplayer.get_unique_id(), 0)) * Campaign.GLASS_ROOM_POINT_VALUE
++				_center.text += "\n\nYOU GAIN %d POINTS" % gained
++				Campaign.report_done(Campaign.points + gained, false)
++			else:
++				_back_button.visible = true
++				Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
++				var me := NetPlayers.local_player()
++				if me != null:
++					me.input_blocked = true
+ 
+ 
+ func _on_round_state(data: Dictionary) -> void:
+diff --git a/Levels/The Exit Room/BaseLevel.tscn b/Levels/The Exit Room/BaseLevel.tscn
+index 291f72e..d4a72a3 100644
+--- a/Levels/The Exit Room/BaseLevel.tscn	
++++ b/Levels/The Exit Room/BaseLevel.tscn	
+@@ -36,8 +36,10 @@ size = Vector3(100, 0.5, 100)
+ script = ExtResource("2_fq6q4")
+ base_floor = NodePath("../Floor")
+ player = NodePath("../Player")
+-point_budget = 20
+-min_route_margin = 3
++point_budget = 70
++min_route_margin = 15
++door_cost = 5
++point_scale = 5
+ minigame_fraction = 0.0
+ 
+ [node name="GridMap" type="GridMap" parent="Node3D" unique_id=1673236768]
+@@ -67,4 +69,5 @@ script = ExtResource("5_ed4ln")
+ hud = NodePath("../UI/GameHUD")
+ generator = NodePath("..")
+ player = NodePath("../Player")
+-starting_points = 30
++starting_points = 100
++door_cost = 5
+diff --git a/Levels/The Exit Room/building_generator.gd b/Levels/The Exit Room/building_generator.gd
+index a2cffb7..30eb6a7 100644
+--- a/Levels/The Exit Room/building_generator.gd	
++++ b/Levels/The Exit Room/building_generator.gd	
+@@ -68,6 +68,7 @@ const PROPS := {
+ ## The economy the generator guarantees a route for. Keep these equal to the match settings (SoloMatch warns if not).
+ @export var point_budget := 10               # points a player starts with
+ @export var door_cost := 1                   # points every ordinary door costs
++@export var point_scale := 1                 # multiplies every lose-points room (so a 100-point budget still bites)
+ @export var min_route_margin := 2            # points that must still be left after the cheapest route to the exit
+ @export_range(0.0, 1.0) var minigame_fraction := 0.12   # share of rooms with an OPTIONAL mini-game (reward item for a win)
+ ## Door economy: every crossing consumes one place; the safe route supports all 4 players once.
+@@ -409,6 +410,12 @@ func _roll_effect(rd: RoomData) -> void:
+ 			else:
+ 				rd.penalty = PENALTY_SKIP_ROUND
+ 				rd.amount = 1
++	_scaled_amount(rd)
++
++
++func _scaled_amount(rd: RoomData) -> void:
++	if rd.penalty == PENALTY_LOSE_POINTS:
++		rd.amount *= point_scale
+ 
+ 
+ ## Guarantee after the effects are placed: a route from the start to the exit exists that (a) never enters a
+diff --git a/networking/campaign.gd b/networking/campaign.gd
+new file mode 100644
+index 0000000..8159933
+--- /dev/null
++++ b/networking/campaign.gd
+@@ -0,0 +1,331 @@
++extends Node
++## The whole game, start to finish: 3 levels in a random order, one shared points budget.
++##
++##  * Everybody starts with START_POINTS. Points are money: they carry from level to level.
++##  * The host picks the level order (the lobby's choice first, then the others shuffled).
++##  * Every level calls Campaign.report_done(points, eliminated) when THIS player is finished with it.
++##    When every player is done the host waits a few seconds and sends everybody to the next level.
++##  * An eliminated player restarts the next level with REVIVE_POINTS, so nobody has to leave.
++##  * After the last level the final ranking is shown.
++## Also here: the overall-rules screen shown before the game starts, and the framed
++## level describer that is hung in each level (see Gameplay/level_describer.gd).
++## Levels opened directly from the editor (Campaign.active == false) behave exactly as before.
++
++signal rules_closed
++
++const START_POINTS := 100
++const REVIVE_POINTS := 10
++const GLASS_ROOM_POINT_VALUE := 2     # Glass Room score x this = points gained
++const NEXT_LEVEL_DELAY := 6.0
++
++const BALANCE_SCALE := "res://Levels/Balance Scale/auction_chamber.tscn"
++const GLASS_ROOM := "res://Levels/Glass Room/Scenes/glass_room.tscn"
++const EXIT_ROOM := "res://Levels/The Exit Room/BaseLevel.tscn"
++const ALL_LEVELS: Array[String] = [BALANCE_SCALE, GLASS_ROOM, EXIT_ROOM]
++const LEVEL_NAMES := {
++	BALANCE_SCALE: "THE BALANCE SCALE",
++	GLASS_ROOM: "THE GLASS ROOM",
++	EXIT_ROOM: "THE EXIT ROOM",
++}
++
++const RULES_TEXT := """You and every other player start with 100 POINTS. Points are your money for the whole game.
++
++You will play all 3 levels, in a random order: THE BALANCE SCALE, THE GLASS ROOM and THE EXIT ROOM.
++
++Points carry over from one level to the next. What you spend or lose stays spent, and what you earn stays yours.
++
++A level ends when every player has finished it. The next level then starts by itself.
++
++If you are eliminated in a level, you are not out of the game: you start the next level with only 10 points.
++
++After the last level, the player with the most points wins.
++
++Every level has a framed board on the wall that explains it and shows the floor plan. Read it first!"""
++
++const LEVEL_INFO := {
++	BALANCE_SCALE: {
++		"title": "THE BALANCE SCALE",
++		"body": "Every round all players secretly bid points on the screen at their seat.\n\nThe HIGHEST UNIQUE bid wins the round and pays that bid. Everyone else pays the round's penalty, which grows each round, and their acid pot fills by the gap between the winning bid and their own bid.\n\nIf two players tie for the highest bid, nobody wins and everybody pays the penalty.\n\nYou are eliminated when your points drop below zero or your acid pot overflows. The points you keep carry on to the next level.",
++	},
++	GLASS_ROOM: {
++		"title": "THE GLASS ROOM",
++		"body": "One player at a time is the PERFORMER. They see a secret and walk into the glass room, where they must act it out with gestures. No talking, no writing.\n\nEveryone else watches through the glass and types guesses: press ENTER to type, ENTER again to send. You only get a few guesses each round.\n\nCorrect guesses score points, and the performer scores for every observer who solves it. Everybody takes a turn as performer.\n\nYour score is turned into points that carry on to the next level. Needs at least 2 players.",
++	},
++	EXIT_ROOM: {
++		"title": "THE EXIT ROOM",
++		"body": "You are inside a building of rooms joined by doors. Find the EXIT.\n\nEvery door you pass costs points, and some rooms cost more points or lock you in for a while. Rooms with a mini-game give a reward item if you win.\n\nNot every route is affordable, so plan your way with the floor plan.\n\nYou finish the level when you reach the exit. The level ends when every player has finished. Points you have left carry on.",
++	},
++}
++
++var active := false
++var points := START_POINTS          # this machine's own carried points
++var order: Array[String] = []       # host only
++var index := 0                      # host only
++var all_points: Dictionary = {}     # host only: peer_id -> points
++var names: Dictionary = {}
++
++var _done: Dictionary = {}          # host only: peer_id -> true
++var _advancing := false
++var _last_scene: Node
++var _overlay: CanvasLayer
++var _notice: Label
++
++
++func _ready() -> void:
++	multiplayer.peer_disconnected.connect(_on_peer_gone)
++	SteamSession.session_closed.connect(_stop)
++
++
++func _process(_delta: float) -> void:
++	var scene := get_tree().current_scene
++	if scene != _last_scene:
++		_last_scene = scene
++		if active and scene != null and LEVEL_INFO.has(scene.scene_file_path):
++			_hang_board(scene)
++
++
++# ------------------------------------------------------------------ starting
++
++## Host only: choose the level order. `first` is the level picked in the lobby.
++func host_begin(first: String) -> void:
++	var rest: Array[String] = []
++	for l in ALL_LEVELS:
++		if l != first:
++			rest.append(l)
++	rest.shuffle()
++	order = [first]
++	order.append_array(rest)
++	index = 0
++	all_points.clear()
++	_done.clear()
++	_advancing = false
++
++
++## Everybody (host included) when the game starts.
++func join() -> void:
++	active = true
++	points = START_POINTS
++
++
++func points_of(peer_id: int) -> int:
++	return int(all_points.get(peer_id, START_POINTS))
++
++
++func _stop() -> void:
++	active = false
++	_advancing = false
++
++
++# ------------------------------------------------------------------ level finished
++
++## A level calls this when THIS player is finished with it.
++## `final_points`: what they have left (or earned). `eliminated`: they were knocked out.
++func report_done(final_points: int, eliminated: bool) -> void:
++	if not active:
++		return
++	points = REVIVE_POINTS if eliminated else maxi(final_points, 0)
++	if multiplayer.is_server():
++		_mark_done(1, points)
++	else:
++		_h_done.rpc_id(1, points)
++
++
++@rpc("any_peer", "reliable")
++func _h_done(pts: int) -> void:
++	if multiplayer.is_server():
++		_mark_done(multiplayer.get_remote_sender_id(), pts)
++
++
++func _mark_done(peer: int, pts: int) -> void:
++	all_points[peer] = pts
++	_done[peer] = true
++	_check_all_done()
++
++
++func _on_peer_gone(peer: int) -> void:
++	if multiplayer.is_server() and active:
++		_done.erase(peer)
++		all_points.erase(peer)
++		_check_all_done()
++
++
++func _check_all_done() -> void:
++	if _advancing or not multiplayer.is_server():
++		return
++	var everyone: Array[int] = [1]
++	for p in multiplayer.get_peers():
++		everyone.append(p)
++	for id in everyone:
++		if not _done.has(id):
++			return
++	_advancing = true
++	var next_name := _peek_next_name(everyone.size())
++	_c_notice.rpc("EVERYONE IS DONE.\n%s" % ("NEXT: " + next_name if next_name != "" else "FINAL RESULTS COMING UP"))
++	await get_tree().create_timer(NEXT_LEVEL_DELAY).timeout
++	_advance(everyone.size())
++
++
++func _next_index(player_count: int) -> int:
++	var i := index + 1
++	while i < order.size():
++		if order[i] == GLASS_ROOM and player_count < 2:
++			i += 1   # the Glass Room needs a performer and at least one observer
++			continue
++		return i
++	return -1
++
++
++func _peek_next_name(player_count: int) -> String:
++	var i := _next_index(player_count)
++	return String(LEVEL_NAMES[order[i]]) if i >= 0 else ""
++
++
++func _advance(player_count: int) -> void:
++	var i := _next_index(player_count)
++	_done.clear()
++	_advancing = false
++	if i < 0:
++		_c_end.rpc(all_points)
++		return
++	index = i
++	_c_goto.rpc(order[i], randi())
++
++
++@rpc("authority", "call_local", "reliable")
++func _c_goto(path: String, seed_value: int) -> void:
++	SteamLobby.level_seed = seed_value   # a fresh Exit Room building for every visit
++	_clear_overlay()
++	get_tree().change_scene_to_file(path)
++
++
++@rpc("authority", "call_local", "reliable")
++func _c_notice(text: String) -> void:
++	_clear_overlay()
++	_overlay = CanvasLayer.new()
++	_overlay.layer = 90
++	add_child(_overlay)
++	_notice = Label.new()
++	_notice.text = text
++	_notice.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
++	_notice.set_anchors_and_offsets_preset(Control.PRESET_CENTER_TOP, Control.PRESET_MODE_MINSIZE)
++	_notice.anchor_left = 0.0
++	_notice.anchor_right = 1.0
++	_notice.offset_top = 90.0
++	_notice.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	_notice.add_theme_font_size_override("font_size", 28)
++	_notice.add_theme_color_override("font_outline_color", Color.BLACK)
++	_notice.add_theme_constant_override("outline_size", 10)
++	_overlay.add_child(_notice)
++
++
++@rpc("authority", "call_local", "reliable")
++func _c_end(final_points: Dictionary) -> void:
++	_clear_overlay()
++	_overlay = CanvasLayer.new()
++	_overlay.layer = 95
++	add_child(_overlay)
++	var bg := ColorRect.new()
++	bg.color = Color(0, 0, 0, 0.88)
++	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
++	_overlay.add_child(bg)
++
++	var ids: Array = final_points.keys()
++	ids.sort_custom(func(a: int, b: int) -> bool: return int(final_points[a]) > int(final_points[b]))
++	var text := "GAME COMPLETE\n\n"
++	for n in ids.size():
++		var id: int = ids[n]
++		var who := str(NetPlayers.names.get(id, "PLAYER")).to_upper()
++		text += "%d.  %s    %d POINTS%s\n" % [n + 1, who, int(final_points[id]), "     WINNER" if n == 0 else ""]
++	var label := Label.new()
++	label.text = text
++	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
++	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
++	label.set_anchors_preset(Control.PRESET_FULL_RECT)
++	label.add_theme_font_size_override("font_size", 36)
++	_overlay.add_child(label)
++
++	var button := Button.new()
++	button.text = "BACK TO MENU"
++	button.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM, Control.PRESET_MODE_MINSIZE)
++	button.offset_top = -120.0
++	button.pressed.connect(_back_to_menu)
++	_overlay.add_child(button)
++
++	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
++	var p := NetPlayers.local_player()
++	if p != null:
++		p.input_blocked = true
++
++
++func _back_to_menu() -> void:
++	_clear_overlay()
++	if LocalLobby.active:
++		LocalLobby.leave()
++	if SteamLobby.in_lobby:
++		SteamLobby.leave()
++	SteamSession.close()
++	active = false
++	get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn")
++
++
++func _clear_overlay() -> void:
++	if _overlay != null and is_instance_valid(_overlay):
++		_overlay.queue_free()
++	_overlay = null
++
++
++# ------------------------------------------------------------------ rules screen
++
++## Shows the overall rules and waits until the player presses the button.
++func show_rules() -> void:
++	var layer := CanvasLayer.new()
++	layer.layer = 100
++	add_child(layer)
++	var bg := ColorRect.new()
++	bg.color = Color(0.02, 0.03, 0.05, 0.97)
++	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
++	layer.add_child(bg)
++
++	var box := VBoxContainer.new()
++	box.set_anchors_preset(Control.PRESET_FULL_RECT)
++	box.offset_left = 120.0
++	box.offset_right = -120.0
++	box.offset_top = 60.0
++	box.offset_bottom = -60.0
++	box.add_theme_constant_override("separation", 24)
++	layer.add_child(box)
++
++	var title := Label.new()
++	title.text = "HOW THE GAME WORKS"
++	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
++	title.add_theme_font_size_override("font_size", 44)
++	box.add_child(title)
++
++	var body := RichTextLabel.new()
++	body.text = RULES_TEXT
++	body.fit_content = false
++	body.size_flags_vertical = Control.SIZE_EXPAND_FILL
++	body.add_theme_font_size_override("normal_font_size", 26)
++	box.add_child(body)
++
++	var button := Button.new()
++	button.text = "I UNDERSTAND - START"
++	button.custom_minimum_size = Vector2(0, 60)
++	box.add_child(button)
++
++	Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
++	await button.pressed
++	layer.queue_free()
++
++
++# ------------------------------------------------------------------ level board
++
++func _hang_board(scene: Node) -> void:
++	await get_tree().create_timer(2.0).timeout   # the level (and the Exit Room building) must exist first
++	if get_tree().current_scene != scene or not is_instance_valid(scene):
++		return
++	var info: Dictionary = LEVEL_INFO[scene.scene_file_path]
++	var board := LevelDescriber.new()
++	board.name = "LevelBoard"
++	scene.add_child(board)
++	board.build(scene, info["title"], info["body"])
+diff --git a/networking/net_players.gd b/networking/net_players.gd
+index f615912..1d5504a 100644
+--- a/networking/net_players.gd
++++ b/networking/net_players.gd
+@@ -156,6 +156,25 @@ func _on_peer_disconnected(id: int) -> void:
+ 	_loaded.erase(id)
+ 
+ 
++# --- finished players ---------------------------------------------------------------------------
++
++## Tell everyone this player is done with the level: their copy disappears so it can never block a doorway.
++func set_finished(on: bool) -> void:
++	if is_online():
++		_remote_finished.rpc(on)
++
++
++@rpc("any_peer", "reliable")
++func _remote_finished(on: bool) -> void:
++	var id := multiplayer.get_remote_sender_id()
++	var p: CharacterBody3D = remotes.get(id)
++	if p == null or not is_instance_valid(p):
++		return
++	p.visible = not on
++	p.collision_layer = 0 if on else 1
++	p.collision_mask = 0 if on else 1
++
++
+ # --- announcements -----------------------------------------------------------------------------
+ 
+ func announce(text: String) -> void:
+diff --git a/project.godot b/project.godot
+index 748517e..b8d35b5 100644
+--- a/project.godot
++++ b/project.godot
+@@ -22,6 +22,7 @@ SteamLobby="*res://networking/steam/steam_lobby.gd"
+ SteamSession="*res://networking/steam/steam_session.gd"
+ NetPlayers="*res://networking/net_players.gd"
+ LocalLobby="*res://networking/local_lobby.gd"
++Campaign="*res://networking/campaign.gd"
+ 
+ [display]
+ 
+diff --git a/ui/hud/solo_match.gd b/ui/hud/solo_match.gd
+index 51d08f6..fa42476 100644
+--- a/ui/hud/solo_match.gd
++++ b/ui/hud/solo_match.gd
+@@ -28,7 +28,7 @@ const PLAYER_ID := 1
+ 
+ 
+ func _ready() -> void:
+-	_points = starting_points
++	_points = Campaign.points if Campaign.active else starting_points
+ 	_rewards.slots = reward_slots
+ 	_rewards.tradable = rewards_tradable
+ 	_rewards.reusable = rewards_reusable
+@@ -62,8 +62,7 @@ func _ready() -> void:
+ 		# Online this level is a race through the same building; each player runs their own points.
+ 		NetPlayers.announcement.connect(func(text: String) -> void: hud.notify({"type": "info", "title": text, "detail": ""}))
+ 		hud.victory_continue.connect(func() -> void:
+-			SteamSession.close()
+-			get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn"))
++			hud.notify({"type": "info", "title": "WAITING FOR THE OTHER PLAYERS", "detail": "THE NEXT LEVEL STARTS WHEN EVERYONE IS DONE"}))
+ 	else:
+ 		hud.victory_continue.connect(func() -> void: get_tree().change_scene_to_file("res://Levels/Balance Scale/auction_chamber.tscn"))
+ 	hud.item_use_requested.connect(_on_item_use_requested)
+@@ -223,6 +222,8 @@ func _on_exit_reached(body: Node3D) -> void:
+ 	if body != player or _eliminated or _finished:
+ 		return
+ 	_finished = true
++	Campaign.report_done(_points, false)
++	NetPlayers.set_finished(true)   # others no longer see (or bump into) a player who has finished
+ 	NetPlayers.announce("%s REACHED THE EXIT" % (SteamManager.persona_name.to_upper() if SteamManager.persona_name != "" else "A PLAYER"))
+ 	var seconds: int = (Time.get_ticks_msec() - _start_msec) / 1000
+ 	hud.show_victory({
+@@ -242,6 +243,8 @@ func _spend(amount: int, detail: String) -> void:
+ 	_push_state()
+ 	if _points < 0 and not _eliminated:
+ 		_eliminated = true
++		Campaign.report_done(0, true)
++		NetPlayers.set_finished(true)
+ 		hud.show_elimination({"reason": "YOU RAN OUT OF POINTS", "points": 0, "spectate": false})
+ 		await get_tree().create_timer(6.0).timeout
+ 		get_tree().reload_current_scene()
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index 9b199b7..206df3a 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -13,7 +13,7 @@ var _level_index := 0
+ const LEVELS := [
+ 	{"name": "BALANCE SCALE", "path": "res://Levels/Balance Scale/auction_chamber.tscn"},
+ 	{"name": "GLASS ROOM", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
+-	{"name": "THE EXIT ROOM (RACE)", "path": ""},  # uses level_path
++	{"name": "THE EXIT ROOM", "path": "res://Levels/The Exit Room/BaseLevel.tscn"},
+ ]
+ 
+ 
+@@ -84,12 +84,16 @@ func _on_start() -> void:
+ 		# connection FIRST so clients have something to connect to, then announces
+ 		# the level through the lobby.
+ 		if SteamSession.host_match():
++			Campaign.host_begin(_selected_level())
+ 			SteamLobby.start_match(_selected_level())
+ 	else:
++		Campaign.host_begin(_selected_level())
+ 		LocalLobby.start_match(_selected_level())
+ 
+ 
+ func _on_match_starting(path: String) -> void:
++	Campaign.join()
++	await Campaign.show_rules()   # the overall rules, before anybody starts
+ 	if LocalLobby.active or SteamLobby.is_host():
+ 		_load_level(path)
+ 		return
+-- 
+2.43.0
+

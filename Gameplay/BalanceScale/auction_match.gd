@@ -60,10 +60,13 @@ func setup(player_list: Array[Dictionary], cfg: BalanceScaleConfig = null) -> bo
 		config = cfg
 	players = player_list.duplicate()
 	var ids: Array[int] = []
+	var starting: Dictionary = {}
 	for p in players:
 		ids.append(int(p["id"]))
+		if p.has("points"):
+			starting[int(p["id"])] = int(p["points"])
 	game = BalanceScaleGame.new()
-	if not game.setup_with_config(ids, config):
+	if not game.setup_with_config(ids, config, starting):
 		return false
 	game.rng.seed = rng.randi()
 	_set_state(S.SEATING, 0.0)

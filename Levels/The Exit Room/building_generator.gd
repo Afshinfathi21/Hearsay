@@ -68,6 +68,7 @@ const PROPS := {
 ## The economy the generator guarantees a route for. Keep these equal to the match settings (SoloMatch warns if not).
 @export var point_budget := 10               # points a player starts with
 @export var door_cost := 1                   # points every ordinary door costs
+@export var point_scale := 1                 # multiplies every lose-points room (so a 100-point budget still bites)
 @export var min_route_margin := 2            # points that must still be left after the cheapest route to the exit
 @export_range(0.0, 1.0) var minigame_fraction := 0.12   # share of rooms with an OPTIONAL mini-game (reward item for a win)
 ## Door economy: every crossing consumes one place; the safe route supports all 4 players once.
@@ -409,6 +410,12 @@ func _roll_effect(rd: RoomData) -> void:
 			else:
 				rd.penalty = PENALTY_SKIP_ROUND
 				rd.amount = 1
+	_scaled_amount(rd)
+
+
+func _scaled_amount(rd: RoomData) -> void:
+	if rd.penalty == PENALTY_LOSE_POINTS:
+		rd.amount *= point_scale
 
 
 ## Guarantee after the effects are placed: a route from the start to the exit exists that (a) never enters a

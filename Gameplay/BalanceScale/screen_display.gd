@@ -8,6 +8,9 @@ var _top: Label
 var _big: Label
 var _bottom: Label
 var _bg: ColorRect
+var _content_w := 0.0
+var _slot_h := 0.0
+var _max_sizes: Array[int] = [0, 0, 0]
 
 
 ## `quarter_turns`: rotate the content by 90 degrees steps (clockwise, negative = anticlockwise),
@@ -41,9 +44,12 @@ func attach(mesh: MeshInstance3D, size: Vector2i, quarter_turns: int = 0) -> voi
 	box.alignment = BoxContainer.ALIGNMENT_CENTER
 	content.add_child(box)
 	var h := content_size.y
-	_top = _label(box, int(h * 0.16))
-	_big = _label(box, int(h * 0.46))
-	_bottom = _label(box, int(h * 0.16))
+	_content_w = content_size.x * 0.94
+	_slot_h = h / 3.0 * 0.96          # the three labels share the height equally
+	_max_sizes = [int(h * 0.16), int(h * 0.30), int(h * 0.16)]
+	_top = _label(box, _max_sizes[0])
+	_big = _label(box, _max_sizes[1])
+	_bottom = _label(box, _max_sizes[2])
 
 	var mat := StandardMaterial3D.new()
 	mat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
@@ -52,13 +58,28 @@ func attach(mesh: MeshInstance3D, size: Vector2i, quarter_turns: int = 0) -> voi
 
 
 func show_text(top: String, big: String, bottom: String, color: Color = Color(0.9, 0.95, 1.0), background: Color = Color(0.02, 0.03, 0.04)) -> void:
-	_top.text = top
-	_big.text = big
-	_bottom.text = bottom
+	_fit(_top, top, _max_sizes[0])
+	_fit(_big, big, _max_sizes[1])
+	_fit(_bottom, bottom, _max_sizes[2])
 	_big.add_theme_color_override("font_color", color)
 	_top.add_theme_color_override("font_color", color.darkened(0.25))
 	_bottom.add_theme_color_override("font_color", color.darkened(0.25))
 	_bg.color = background
+
+
+## Wraps the text and shrinks the font until it fits its slot completely.
+func _fit(label: Label, text: String, max_size: int) -> void:
+	label.text = text
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.custom_minimum_size = Vector2(_content_w, 0.0)
+	var font := label.get_theme_default_font()
+	var size := maxi(max_size, 10)
+	while size > 8 and text != "":
+		var area := font.get_multiline_string_size(text, HORIZONTAL_ALIGNMENT_CENTER, _content_w, size)
+		if area.y <= _slot_h and area.x <= _content_w + 1.0:
+			break
+		size -= 2
+	label.add_theme_font_size_override("font_size", size)
 
 
 ## All text currently on the screen (used by tests to prove nothing secret is shown).

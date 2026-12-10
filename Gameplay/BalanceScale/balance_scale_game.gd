@@ -42,7 +42,8 @@ func setup(player_ids: Array[int], starting_points: int, max_pot_capacity: int) 
 	return setup_with_config(player_ids, cfg)
 
 
-func setup_with_config(player_ids: Array[int], cfg: BalanceScaleConfig) -> bool:
+## `starting: {player_id: points}` overrides cfg.start_points per player (points carried over from earlier levels).
+func setup_with_config(player_ids: Array[int], cfg: BalanceScaleConfig, starting: Dictionary = {}) -> bool:
 	if state != State.NOT_STARTED or player_ids.size() < 2 or cfg == null:
 		return false
 	if cfg.start_points < 0 or cfg.capacity <= 0:
@@ -57,7 +58,7 @@ func setup_with_config(player_ids: Array[int], cfg: BalanceScaleConfig) -> bool:
 	config = cfg
 	pot_capacity = cfg.capacity
 	for player_id in player_ids:
-		points[player_id] = cfg.start_points
+		points[player_id] = int(starting.get(player_id, cfg.start_points))
 		acid[player_id] = 0
 		eliminated[player_id] = false
 

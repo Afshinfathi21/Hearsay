@@ -156,6 +156,25 @@ func _on_peer_disconnected(id: int) -> void:
 	_loaded.erase(id)
 
 
+# --- finished players ---------------------------------------------------------------------------
+
+## Tell everyone this player is done with the level: their copy disappears so it can never block a doorway.
+func set_finished(on: bool) -> void:
+	if is_online():
+		_remote_finished.rpc(on)
+
+
+@rpc("any_peer", "reliable")
+func _remote_finished(on: bool) -> void:
+	var id := multiplayer.get_remote_sender_id()
+	var p: CharacterBody3D = remotes.get(id)
+	if p == null or not is_instance_valid(p):
+		return
+	p.visible = not on
+	p.collision_layer = 0 if on else 1
+	p.collision_mask = 0 if on else 1
+
+
 # --- announcements -----------------------------------------------------------------------------
 
 func announce(text: String) -> void:

@@ -22,7 +22,7 @@ func setup_mirror(player_list: Array[Dictionary], cfg: BalanceScaleConfig, my_id
 	game.round_number = 0
 	for p in players:
 		var id: int = p["id"]
-		game.points[id] = cfg.start_points
+		game.points[id] = int(p.get("points", cfg.start_points))
 		game.acid[id] = 0
 		game.eliminated[id] = false
 	state = S.SEATING

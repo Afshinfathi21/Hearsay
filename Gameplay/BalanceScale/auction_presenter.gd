@@ -206,7 +206,8 @@ func _start_online_match(seat_of_peer: Dictionary) -> void:
 	var list: Array[Dictionary] = []
 	for id: int in ids:
 		list.append({"id": id, "name": str(NetPlayers.names.get(id, "PLAYER")).to_upper(),
-			"is_bot": false, "seat": seat_of_peer[id], "personality": ""})
+			"is_bot": false, "seat": seat_of_peer[id], "personality": "",
+			"points": Campaign.points_of(id) if Campaign.active else config.start_points})
 	_add_bots(list)
 	_prepare_table(list)
 
@@ -373,6 +374,9 @@ func _on_player_eliminated(id: int, reason: String) -> void:
 
 
 func _on_game_finished(winner_id: int) -> void:
+	if Campaign.active and auction != null and auction.game != null:
+		var mine := int(auction.game.points.get(human_id, 0))
+		Campaign.report_done(maxi(mine, 0), bool(auction.game.eliminated.get(human_id, false)))
 	_bid_panel.close()
 	_sfx.play("gameover" if winner_id != human_id else "win")
 	seating.end_game()

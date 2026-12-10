@@ -22,6 +22,7 @@ SteamLobby="*res://networking/steam/steam_lobby.gd"
 SteamSession="*res://networking/steam/steam_session.gd"
 NetPlayers="*res://networking/net_players.gd"
 LocalLobby="*res://networking/local_lobby.gd"
+Campaign="*res://networking/campaign.gd"
 
 [display]
 

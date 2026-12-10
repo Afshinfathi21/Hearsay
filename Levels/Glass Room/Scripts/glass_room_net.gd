@@ -159,11 +159,16 @@ func _handle(kind: String, data: Dictionary) -> void:
 		"match_summary":
 			_center.text = _scores_text("FINAL SCORES", data["total"])
 			_center.visible = true
-			_back_button.visible = true
-			Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
-			var me := NetPlayers.local_player()
-			if me != null:
-				me.input_blocked = true
+			if Campaign.active:
+				var gained := int(data["total"].get(multiplayer.get_unique_id(), 0)) * Campaign.GLASS_ROOM_POINT_VALUE
+				_center.text += "\n\nYOU GAIN %d POINTS" % gained
+				Campaign.report_done(Campaign.points + gained, false)
+			else:
+				_back_button.visible = true
+				Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
+				var me := NetPlayers.local_player()
+				if me != null:
+					me.input_blocked = true
 
 
 func _on_round_state(data: Dictionary) -> void:

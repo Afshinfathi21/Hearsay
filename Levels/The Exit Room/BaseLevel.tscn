@@ -36,8 +36,10 @@ size = Vector3(100, 0.5, 100)
 script = ExtResource("2_fq6q4")
 base_floor = NodePath("../Floor")
 player = NodePath("../Player")
-point_budget = 20
-min_route_margin = 3
+point_budget = 70
+min_route_margin = 15
+door_cost = 5
+point_scale = 5
 minigame_fraction = 0.0
 
 [node name="GridMap" type="GridMap" parent="Node3D" unique_id=1673236768]
@@ -67,4 +69,5 @@ script = ExtResource("5_ed4ln")
 hud = NodePath("../UI/GameHUD")
 generator = NodePath("..")
 player = NodePath("../Player")
-starting_points = 30
+starting_points = 100
+door_cost = 5

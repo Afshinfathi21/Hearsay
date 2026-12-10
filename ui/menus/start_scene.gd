@@ -13,7 +13,7 @@ var _level_index := 0
 const LEVELS := [
 	{"name": "BALANCE SCALE", "path": "res://Levels/Balance Scale/auction_chamber.tscn"},
 	{"name": "GLASS ROOM", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
-	{"name": "THE EXIT ROOM (RACE)", "path": ""},  # uses level_path
+	{"name": "THE EXIT ROOM", "path": "res://Levels/The Exit Room/BaseLevel.tscn"},
 ]
 
 
@@ -84,12 +84,16 @@ func _on_start() -> void:
 		# connection FIRST so clients have something to connect to, then announces
 		# the level through the lobby.
 		if SteamSession.host_match():
+			Campaign.host_begin(_selected_level())
 			SteamLobby.start_match(_selected_level())
 	else:
+		Campaign.host_begin(_selected_level())
 		LocalLobby.start_match(_selected_level())
 
 
 func _on_match_starting(path: String) -> void:
+	Campaign.join()
+	await Campaign.show_rules()   # the overall rules, before anybody starts
 	if LocalLobby.active or SteamLobby.is_host():
 		_load_level(path)
 		return

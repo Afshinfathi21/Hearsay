@@ -28,7 +28,7 @@ const PLAYER_ID := 1
 
 
 func _ready() -> void:
-	_points = starting_points
+	_points = Campaign.points if Campaign.active else starting_points
 	_rewards.slots = reward_slots
 	_rewards.tradable = rewards_tradable
 	_rewards.reusable = rewards_reusable
@@ -62,8 +62,7 @@ func _ready() -> void:
 		# Online this level is a race through the same building; each player runs their own points.
 		NetPlayers.announcement.connect(func(text: String) -> void: hud.notify({"type": "info", "title": text, "detail": ""}))
 		hud.victory_continue.connect(func() -> void:
-			SteamSession.close()
-			get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn"))
+			hud.notify({"type": "info", "title": "WAITING FOR THE OTHER PLAYERS", "detail": "THE NEXT LEVEL STARTS WHEN EVERYONE IS DONE"}))
 	else:
 		hud.victory_continue.connect(func() -> void: get_tree().change_scene_to_file("res://Levels/Balance Scale/auction_chamber.tscn"))
 	hud.item_use_requested.connect(_on_item_use_requested)
@@ -223,6 +222,8 @@ func _on_exit_reached(body: Node3D) -> void:
 	if body != player or _eliminated or _finished:
 		return
 	_finished = true
+	Campaign.report_done(_points, false)
+	NetPlayers.set_finished(true)   # others no longer see (or bump into) a player who has finished
 	NetPlayers.announce("%s REACHED THE EXIT" % (SteamManager.persona_name.to_upper() if SteamManager.persona_name != "" else "A PLAYER"))
 	var seconds: int = (Time.get_ticks_msec() - _start_msec) / 1000
 	hud.show_victory({
@@ -242,6 +243,8 @@ func _spend(amount: int, detail: String) -> void:
 	_push_state()
 	if _points < 0 and not _eliminated:
 		_eliminated = true
+		Campaign.report_done(0, true)
+		NetPlayers.set_finished(true)
 		hud.show_elimination({"reason": "YOU RAN OUT OF POINTS", "points": 0, "spectate": false})
 		await get_tree().create_timer(6.0).timeout
 		get_tree().reload_current_scene()
