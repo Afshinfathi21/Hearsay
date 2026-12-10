@@ -53,7 +53,8 @@ const LEVEL_INFO := {
 	},
 	EXIT_ROOM: {
 		"title": "THE EXIT ROOM",
-		"body": "You are inside a building of rooms joined by doors. Find the EXIT.\n\nEvery door you pass costs points, and some rooms cost more points or lock you in for a while. Rooms with a mini-game give a reward item if you win.\n\nNot every route is affordable, so plan your way with the floor plan.\n\nYou finish the level when you reach the exit. The level ends when every player has finished. Points you have left carry on.",
+		"layout": "map",   # a big building footprint on the wall, almost no text
+		"body": "FIND THE EXIT.  EVERY DOOR COSTS POINTS.\nTHE PLAN SHOWS THE BUILDING'S SHAPE. ROOM NAMES MATCH THE PLATES ON THE ROOM WALLS.",
 	},
 }
 
@@ -328,4 +329,4 @@ func _hang_board(scene: Node) -> void:
 	var board := LevelDescriber.new()
 	board.name = "LevelBoard"
 	scene.add_child(board)
-	board.build(scene, info["title"], info["body"])
+	board.build(scene, info["title"], info["body"], str(info.get("layout", "text")))

@@ -16,7 +16,7 @@ const COLOR_WALL := Color(0.96, 0.96, 0.99)
 const COLOR_YOU := Color(0.2, 1.0, 0.35)
 
 
-func build(level: Node3D, title: String, body: String) -> void:
+func build(level: Node3D, title: String, body: String, layout := "text") -> void:
 	# let the physics server register the level's colliders first
 	for i in 3:
 		await get_tree().physics_frame
@@ -28,6 +28,11 @@ func build(level: Node3D, title: String, body: String) -> void:
 	var exclude := _body_rids()
 
 	var placement := _pick_wall(space, cam, exclude)
+	if layout == "map":
+		var generator := _find_generator(level)
+		if generator != null:
+			_make_building_map(placement, generator, title, body)
+			return
 	var plan := _draw_plan(space, level, player.global_position, exclude)
 	_make_board(placement, plan, title, body)
 
@@ -43,15 +48,17 @@ func _pick_wall(space: PhysicsDirectSpaceState3D, cam: Camera3D, exclude: Array[
 	var best_score := -1.0
 	var best_pos := Vector3.ZERO
 	var best_normal := Vector3.ZERO
-	for k in 16:
-		var dir := Vector3.FORWARD.rotated(Vector3.UP, TAU * k / 16.0)
-		var query := PhysicsRayQueryParameters3D.create(origin, origin + dir * 10.0)
+	for k in 32:
+		var dir := Vector3.FORWARD.rotated(Vector3.UP, TAU * k / 32.0)
+		var query := PhysicsRayQueryParameters3D.create(origin, origin + dir * 14.0)
 		query.exclude = exclude
 		var hit := space.intersect_ray(query)
 		if hit.is_empty() or absf(hit["normal"].y) > 0.4:
 			continue
+		if "door" in String((hit["collider"] as Node).name).to_lower():
+			continue   # never hang a board on a door
 		var dist: float = origin.distance_to(hit["position"])
-		if dist < 2.2:
+		if dist < 1.8:
 			continue
 		var score := minf(dist, 9.0) + 4.0 * maxf(dir.dot(forward), 0.0)
 		if score > best_score:
@@ -139,6 +146,80 @@ func _level_area(level: Node3D, you: Vector3) -> Rect2:
 		centre = Vector2(box.get_center().x, box.get_center().z)
 		half = clampf(maxf(box.size.x, box.size.z) * 0.5 + 2.0, 12.0, 70.0)
 	return Rect2(centre - Vector2(half, half), Vector2(half, half) * 2.0)
+
+
+# ------------------------------------------------------------------ the Exit Room: building footprint
+
+const MAP_PIXELS := 512
+const MAP_METERS := 2.0
+
+const COLOR_ROOM := Color(0.36, 0.42, 0.52)
+const COLOR_START := Color(0.2, 0.85, 0.35)
+const COLOR_COURTYARD := Color(0.12, 0.14, 0.17)
+const COLOR_MAP_BG := Color(0.05, 0.06, 0.08)
+
+
+func _find_generator(level: Node) -> Node:
+	for n in level.find_children("*", "Node3D", true, false):
+		if "room_list" in n and "rooms_per_side" in n and not (n.get("room_list") as Array).is_empty():
+			return n
+	return null
+
+
+## One square per room (the courtyard hole left empty). Doors, traps and the exit are NOT shown:
+## the map is the building's shape and the room names, nothing that gives the way out away.
+func _make_building_map(placement: Transform3D, gen: Node, title: String, hint: String) -> void:
+	var n: int = gen.get("rooms_per_side")
+	var px := float(MAP_PIXELS) / n
+	var img := Image.create_empty(MAP_PIXELS, MAP_PIXELS, false, Image.FORMAT_RGBA8)
+	img.fill(COLOR_MAP_BG)
+	var start: Vector2i = gen.get("start_room")
+	var labels: Array[Dictionary] = []
+	for rd in gen.get("room_list"):
+		var c: Vector2i = rd.coord
+		var color := COLOR_START if c == start else COLOR_ROOM
+		var x0 := int(c.x * px) + 4
+		var y0 := int(c.y * px) + 4
+		img.fill_rect(Rect2i(x0, y0, int(px) - 8, int(px) - 8), color)
+		labels.append({"text": rd.label, "col": c.x, "row": c.y})
+	if bool(gen.get("has_hole")):
+		var h: Vector2i = gen.get("hole_room")
+		if h.x >= 0:
+			img.fill_rect(Rect2i(int(h.x * px) + 4, int(h.y * px) + 4, int(px) - 8, int(px) - 8), COLOR_COURTYARD)
+	var tex := ImageTexture.create_from_image(img)
+
+	var root := Node3D.new()
+	root.name = "Board"
+	add_child(root)
+	root.global_transform = placement
+
+	var frame := MeshInstance3D.new()
+	frame.mesh = _box(Vector3(2.6, 2.85, 0.06), Color(0.30, 0.20, 0.12))
+	frame.position = Vector3(0, 0.0, 0.03)
+	root.add_child(frame)
+	var backing := MeshInstance3D.new()
+	backing.mesh = _box(Vector3(2.44, 2.69, 0.02), COLOR_MAP_BG)
+	backing.position = Vector3(0, 0.0, 0.065)
+	root.add_child(backing)
+
+	var sprite := Sprite3D.new()
+	sprite.texture = tex
+	sprite.pixel_size = MAP_METERS / MAP_PIXELS
+	sprite.shaded = false
+	sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+	sprite.position = Vector3(0, -0.06, 0.08)
+	root.add_child(sprite)
+
+	root.add_child(_label(title, 44, Vector3(0, 1.36, 0.08), 1400, HORIZONTAL_ALIGNMENT_CENTER, Color(1.0, 0.82, 0.35)))
+	root.add_child(_label(hint, 20, Vector3(0, -1.1, 0.08), 1500, HORIZONTAL_ALIGNMENT_CENTER, Color(0.78, 0.82, 0.9)))
+	root.add_child(_label("N", 30, Vector3(1.12, 1.12, 0.08), 100, HORIZONTAL_ALIGNMENT_CENTER, Color(0.9, 0.9, 1.0)))
+
+	var cell_m := MAP_METERS / n
+	for l in labels:
+		var pos := Vector3(-MAP_METERS * 0.5 + (l["col"] + 0.5) * cell_m, -0.06 + MAP_METERS * 0.5 - (l["row"] + 0.5) * cell_m, 0.09)
+		root.add_child(_label(str(l["text"]), 22, pos + Vector3(0, 0.05, 0), 200, HORIZONTAL_ALIGNMENT_CENTER, Color(0.97, 0.98, 1.0)))
+	var sc := Vector3(-MAP_METERS * 0.5 + (start.x + 0.5) * cell_m, -0.06 + MAP_METERS * 0.5 - (start.y + 0.5) * cell_m - 0.09, 0.09)
+	root.add_child(_label("START", 16, sc, 200, HORIZONTAL_ALIGNMENT_CENTER, Color(0.02, 0.1, 0.04)))
 
 
 # ------------------------------------------------------------------ the board itself
