@@ -25,7 +25,8 @@ var slots: Dictionary = {}    # peer_id -> index in the spawn list (same on ever
 var spawn_names: Array = []   # names of the spawn markers, e.g. "Spawn_East" (empty if none)
 
 var _level: Node
-var _loaded: Dictionary = {}  # host only: peer_id -> display name
+var _reports: Dictionary = {}  # host only: level serial -> {peer_id -> display name}
+var _pending_report := false
 var _spawn_names: Array = []
 var _begun := false
 var _send_timer := 0.0
@@ -54,8 +55,10 @@ func _process(delta: float) -> void:
 	if scene != _level:
 		_level = scene
 		_reset()
-		if scene != null and local_player() != null:
-			_report_loaded()
+		_pending_report = scene != null and local_player() != null
+	if _pending_report and not Campaign.intro_blocking:
+		_pending_report = false
+		_report_loaded()   # the player clicked "start" on the intro screen
 
 	if not _begun:
 		return
@@ -72,7 +75,6 @@ func _reset() -> void:
 			r.queue_free()
 	remotes.clear()
 	_targets.clear()
-	_loaded.clear()
 	names.clear()
 	slots.clear()
 	spawn_names.clear()
@@ -84,24 +86,37 @@ func _report_loaded() -> void:
 	if my_name == "":
 		my_name = LocalLobby.my_name if LocalLobby.my_name != "" else "Player"
 	if multiplayer.is_server():
-		_mark_loaded(1, my_name)
+		_mark_loaded(1, my_name, Campaign.level_serial)
 	else:
-		_client_loaded.rpc_id(1, my_name)
+		_client_loaded.rpc_id(1, my_name, Campaign.level_serial)
 
 
 @rpc("any_peer", "reliable")
-func _client_loaded(display_name: String) -> void:
+func _client_loaded(display_name: String, serial: int) -> void:
 	if multiplayer.is_server():
-		_mark_loaded(multiplayer.get_remote_sender_id(), display_name)
+		_mark_loaded(multiplayer.get_remote_sender_id(), display_name, serial)
 
 
-func _mark_loaded(peer_id: int, display_name: String) -> void:
-	_loaded[peer_id] = display_name
+func _mark_loaded(peer_id: int, display_name: String, serial: int) -> void:
+	# A fast client can report before the host has even switched level: keep reports per level.
+	if not _reports.has(serial):
+		_reports[serial] = {}
+	_reports[serial][peer_id] = display_name
+	_check_everyone_loaded()
+
+
+func _check_everyone_loaded() -> void:
+	if _level == null or _begun:
+		return
+	var serial := Campaign.level_serial
+	var loaded: Dictionary = _reports.get(serial, {})
+	if not loaded.has(1):
+		return   # the host itself has not clicked yet
 	var everyone: Array[int] = [1]
 	for peer in multiplayer.get_peers():
 		everyone.append(peer)
 	for id in everyone:
-		if not _loaded.has(id):
+		if not loaded.has(id):
 			return
 	if _begun:
 		return
@@ -113,7 +128,7 @@ func _mark_loaded(peer_id: int, display_name: String) -> void:
 	for i in everyone.size():
 		assignments[everyone[i]] = spawns[i % spawns.size()]
 		slot_map[everyone[i]] = i % spawns.size()
-	_begin.rpc(assignments, _loaded, slot_map, _spawn_names)
+	_begin.rpc(assignments, loaded, slot_map, _spawn_names)
 
 
 @rpc("authority", "call_local", "reliable")
@@ -153,7 +168,10 @@ func _on_peer_disconnected(id: int) -> void:
 			remotes[id].queue_free()
 		remotes.erase(id)
 	_targets.erase(id)
-	_loaded.erase(id)
+	for serial in _reports:
+		_reports[serial].erase(id)
+	if multiplayer.is_server():
+		_check_everyone_loaded()
 
 
 # --- finished players ---------------------------------------------------------------------------

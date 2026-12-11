@@ -1,0 +1,51 @@
+From 5f417ab76f2b31dd959510de385ec020f50fd764 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 09:14:44 +0000
+Subject: [PATCH 1/2] Skip refresh until the first host update reaches a client
+
+---
+ Gameplay/BalanceScale/auction_presenter.gd | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/Gameplay/BalanceScale/auction_presenter.gd b/Gameplay/BalanceScale/auction_presenter.gd
+index 772d98a..295b883 100644
+--- a/Gameplay/BalanceScale/auction_presenter.gd
++++ b/Gameplay/BalanceScale/auction_presenter.gd
+@@ -411,6 +411,8 @@ func _refresh_all() -> void:
+ 	if auction == null:
+ 		return
+ 	var view := auction.public_view()
++	if view.is_empty():
++		return   # a client's mirror has nothing until the host's first update arrives
+ 	_board.update_view(view, human_id)
+ 	_push_hud(view)
+ 	_refresh_timer_displays()
+-- 
+2.43.0
+
+
+From f903ac111c0900ac1a2b74d5f5c4ec6a40ca5082 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 09:14:51 +0000
+Subject: [PATCH 2/2] Guard timer displays against empty mirror view
+
+---
+ Gameplay/BalanceScale/auction_presenter.gd | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Gameplay/BalanceScale/auction_presenter.gd b/Gameplay/BalanceScale/auction_presenter.gd
+index 295b883..ea836a6 100644
+--- a/Gameplay/BalanceScale/auction_presenter.gd
++++ b/Gameplay/BalanceScale/auction_presenter.gd
+@@ -435,7 +435,7 @@ func _push_hud(view: Dictionary) -> void:
+ 
+ 
+ func _refresh_timer_displays() -> void:
+-	if auction == null:
++	if auction == null or auction.public_view().is_empty():
+ 		return
+ 	if _bid_panel.is_open() and not _bid_panel.locked:
+ 		_bid_panel.set_time(auction.time_left, auction.time_total)
+-- 
+2.43.0
+

@@ -42,13 +42,13 @@ func _ready() -> void:
 		push_error("SoloMatch: could not find the building generator. Put building_generator.gd on your level root and assign it to Generator.")
 		return
 
-	if "point_budget" in generator and (generator.point_budget != starting_points or generator.door_cost != door_cost):
+	if "point_budget" in generator and (generator.point_budget > starting_points):
 		push_warning("SoloMatch: starting_points/door_cost differ from the generator's point_budget/door_cost; the route guarantee only holds when they match.")
 
 	for rec in generator.door_records:
 		if rec.door == null or rec.is_exit:
 			continue
-		rec.door.cost = door_cost
+		rec.door.cost = rec.cost if rec.cost > 0 else door_cost
 		rec.door.passage_validator = _can_cross
 		generator.set_door_state(rec, rec.capacity, 0)
 		rec.door.interaction_requested.connect(_on_door_interaction_requested)
@@ -222,7 +222,7 @@ func _on_exit_reached(body: Node3D) -> void:
 	if body != player or _eliminated or _finished:
 		return
 	_finished = true
-	Campaign.report_done(_points, false)
+	Campaign.report_done(_points, false, true)   # the campaign pays only the first one to arrive
 	NetPlayers.set_finished(true)   # others no longer see (or bump into) a player who has finished
 	NetPlayers.announce("%s REACHED THE EXIT" % (SteamManager.persona_name.to_upper() if SteamManager.persona_name != "" else "A PLAYER"))
 	var seconds: int = (Time.get_ticks_msec() - _start_msec) / 1000

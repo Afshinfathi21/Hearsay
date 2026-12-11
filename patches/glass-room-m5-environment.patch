@@ -1,0 +1,648 @@
+diff --git a/Levels/Glass Room/DESIGN.md b/Levels/Glass Room/DESIGN.md
+index e5c71c6..d80e69d 100644
+--- a/Levels/Glass Room/DESIGN.md	
++++ b/Levels/Glass Room/DESIGN.md	
+@@ -619,3 +619,28 @@ Rendered with a normal game field of view (70 degrees) at 1280 x 720, software r
+ * Walking while crouched slides the feet; a crouched character keeps the standing collision capsule.
+ * Elbow and shoulder limits are minimal; extreme poses can make sleeves intersect the torso.
+ * Not started: networking, the level itself, secrets and guessing, scoring, voice, audio, modifiers (milestones M5 to M10).
++
++---
++
++## 18. Stage 2 progress: the environment (milestone M5)
++
++Try it: open `Levels/Glass Room/Scenes/glass_room.tscn` and press F6 (you spawn in the observation room; a mannequin
++stands in the performer zone).
++
++| Part | Files | Notes |
++|---|---|---|
++| Greybox rooms, glass, doors, markers | `Scripts/glass_room_environment.gd`, `Scenes/glass_room.tscn` | built in code from constants (section 1.1 sizes); markers: performer spawn, observer spawns, transit points, zone rectangles |
++| Stage surface | `assets/glass_room/materials/grid_wall.gdshader` | matte mid-grey with a faint grid |
++| Audio buses | `Scripts/glass_room_audio.gd` | `GlassObservation`, `GlassPerformer`, `GlassThroughGlass` (low-pass 600 Hz, -10 dB, into observation); no route from observers to the performer |
++| Tests | `tests/glass_room_environment_test.gd` | 33 checks, including 4212 visibility rays |
++
++Measured (acceptance for M5): from every point of the standing zone (0.5 m grid, standing and crouched eyes), rays to
++the performer's feet, hip, chest and raised-hand positions over the whole performer zone are blocked by nothing but the
++glass.
++
++Difference from section 1.1: the **standing zone spans the glass width (6 m), not the room width (8 m).** From the
++0.5 m strips beside the glass, close to it, the performer room's side walls hide the far corners of the performer zone.
++Players can still walk there; it is only where spawns and later observer hints are placed.
++
++Doors follow D14: closed set dressing plus transit points for fade/teleport. Not yet: a vestibule, final lighting
++through real glass on hardware (repeat the hand-legibility check of 17.4 here).
+diff --git a/Levels/Glass Room/README.md b/Levels/Glass Room/README.md
+index 4496e8a..f74f3fd 100644
+--- a/Levels/Glass Room/README.md	
++++ b/Levels/Glass Room/README.md	
+@@ -4,7 +4,7 @@ A multiplayer pantomime level. One player (the performer) stands alone in a lit
+ acts out a secret concept using only their body. The other players (the observers) watch
+ through a large glass wall, discuss by voice, and submit guesses.
+ 
+-**Status: design only (Stage 1). No gameplay code exists yet.**
++**Status: Stage 2. Gesture system (M1–M4) and environment (M5) built; see DESIGN.md sections 17 and 18.**
+ Read [`DESIGN.md`](DESIGN.md) for the complete design, architecture and roadmap.
+ 
+ ## What lives here
+diff --git a/Levels/Glass Room/Scenes/glass_room.tscn b/Levels/Glass Room/Scenes/glass_room.tscn
+new file mode 100644
+index 0000000..0b5c73c
+--- /dev/null
++++ b/Levels/Glass Room/Scenes/glass_room.tscn	
+@@ -0,0 +1,6 @@
++[gd_scene format=3]
++
++[ext_resource type="Script" path="res://Levels/Glass Room/Scripts/glass_room_environment.gd" id="1_env"]
++
++[node name="GlassRoom" type="Node3D"]
++script = ExtResource("1_env")
+diff --git a/Levels/Glass Room/Scripts/glass_room_audio.gd b/Levels/Glass Room/Scripts/glass_room_audio.gd
+new file mode 100644
+index 0000000..44e9721
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_audio.gd	
+@@ -0,0 +1,49 @@
++class_name GlassRoomAudio
++extends RefCounted
++## The Glass Room's audio buses (DESIGN.md 1.4).
++##
++##   GlassObservation  -> Master   observation-room sounds and observer voice
++##   GlassPerformer    -> Master   performer-room sounds as the performer hears them
++##   GlassThroughGlass -> GlassObservation   performer-room sounds as observers hear them: low-passed, quieter
++##
++## There is deliberately no route from the observation room to the performer: the performer hears nothing of the
++## observers. Buses are created at runtime and only once, so the shared project bus layout is not changed.
++
++const OBSERVATION := &"GlassObservation"
++const PERFORMER := &"GlassPerformer"
++const THROUGH_GLASS := &"GlassThroughGlass"
++
++const GLASS_CUTOFF_HZ := 600.0
++const GLASS_ATTENUATION_DB := -10.0
++
++
++static func ensure_buses() -> void:
++	_ensure_bus(OBSERVATION, &"Master")
++	_ensure_bus(PERFORMER, &"Master")
++	var created := _ensure_bus(THROUGH_GLASS, OBSERVATION)
++	if created:
++		var idx := AudioServer.get_bus_index(THROUGH_GLASS)
++		var lp := AudioEffectLowPassFilter.new()
++		lp.cutoff_hz = GLASS_CUTOFF_HZ
++		AudioServer.add_bus_effect(idx, lp)
++		AudioServer.set_bus_volume_db(idx, GLASS_ATTENUATION_DB)
++
++
++## The bus a performer-room sound should play on for the local listener.
++static func performer_room_bus(local_is_performer: bool) -> StringName:
++	return PERFORMER if local_is_performer else THROUGH_GLASS
++
++
++## The bus an observation-room sound should play on; null bus (empty) means the local listener must not hear it.
++static func observation_room_bus(local_is_performer: bool) -> StringName:
++	return &"" if local_is_performer else OBSERVATION
++
++
++static func _ensure_bus(bus_name: StringName, send: StringName) -> bool:
++	if AudioServer.get_bus_index(bus_name) != -1:
++		return false
++	AudioServer.add_bus()
++	var idx := AudioServer.bus_count - 1
++	AudioServer.set_bus_name(idx, bus_name)
++	AudioServer.set_bus_send(idx, send)
++	return true
+diff --git a/Levels/Glass Room/Scripts/glass_room_audio.gd.uid b/Levels/Glass Room/Scripts/glass_room_audio.gd.uid
+new file mode 100644
+index 0000000..99b3844
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_audio.gd.uid	
+@@ -0,0 +1 @@
++uid://crdlf2mpcqc7h
+diff --git a/Levels/Glass Room/Scripts/glass_room_environment.gd b/Levels/Glass Room/Scripts/glass_room_environment.gd
+new file mode 100644
+index 0000000..1d2a4d2
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_environment.gd	
+@@ -0,0 +1,316 @@
++class_name GlassRoomEnvironment
++extends Node3D
++## The Glass Room greybox (milestone M5): observation room, glass wall, performer room, lighting, doors, audio buses.
++## Built in code from the constants below (all greybox targets from DESIGN.md 1.1, tunable in one place).
++##
++## Coordinates: the glass is the plane z = 0. The performer room is z < 0, the observation room z > 0.
++## The performer faces +Z (toward the observers).
++##
++## No gameplay here: later milestones read the markers (spawns, transit points, zone bounds) and the audio buses.
++## Run this scene (F6) to walk around the observation room with a mannequin standing in the performer zone.
++
++# --- dimensions (metres) ---------------------------------------------------------------------------------------
++const OBS_SIZE := Vector3(8.0, 3.2, 6.0)       # observation room: x width, height, z depth
++const PERF_SIZE := Vector3(6.0, 3.2, 5.0)      # performer room
++const GLASS_WIDTH := 6.0
++const GLASS_HEIGHT := 2.9
++const SILL_HEIGHT := 0.05
++const GLASS_THICKNESS := 0.04
++const FRAME_BAR_WIDTH := 0.08
++const WALL_THICKNESS := 0.2
++const ZONE_SIZE := Vector2(4.0, 3.5)           # performer zone, x by z
++const ZONE_GLASS_GAP := 0.5                    # free floor between the glass and the zone
++const OBSERVER_MIN_DIST := 1.0                 # standing zone, distance from the glass
++const OBSERVER_MAX_DIST := 5.0
++const OBSERVER_EYE_HEIGHT := 1.6
++
++## Collision layer for the glass (in addition to layer 1, which blocks bodies and the camera arm).
++const GLASS_LAYER_BIT := 1 << 9   # layer 10
++
++@export var spawn_preview_player := true
++
++var glass_body: StaticBody3D
++var performer_zone_rect: Rect2            # in x/z, performer room
++var observer_zone_rect: Rect2             # in x/z, observation room
++var performer_spawn: Transform3D
++var observer_spawns: Array[Transform3D] = []
++var performer_transit_out: Transform3D     # outside the observation room door (fade point)
++var performer_transit_in: Transform3D      # inside the performer room door
++var preview_player: Node3D
++
++var _wall_mat: Material
++var _obs_mat: StandardMaterial3D
++
++
++func _ready() -> void:
++	GlassRoomAudio.ensure_buses()
++	_make_materials()
++	_build_environment()
++	_build_observation_room()
++	_build_glass_wall()
++	_build_performer_room()
++	_build_lights()
++	_build_doors()
++	_build_markers()
++	if spawn_preview_player:
++		_spawn_preview()
++
++
++## Observer standing points used by the visibility test: a grid over the standing zone.
++func observer_sample_points(step: float = 1.0) -> Array[Vector3]:
++	var out: Array[Vector3] = []
++	var r := observer_zone_rect
++	var x := r.position.x
++	while x <= r.end.x + 0.001:
++		var z := r.position.y
++		while z <= r.end.y + 0.001:
++			out.append(Vector3(x, OBSERVER_EYE_HEIGHT, z))
++			z += step
++		x += step
++	return out
++
++
++func is_in_performer_zone(p: Vector3) -> bool:
++	return performer_zone_rect.has_point(Vector2(p.x, p.z))
++
++
++# --- construction ----------------------------------------------------------------------------------------------
++
++func _make_materials() -> void:
++	var sm := ShaderMaterial.new()
++	sm.shader = load("res://assets/glass_room/materials/grid_wall.gdshader")
++	_wall_mat = sm
++	_obs_mat = StandardMaterial3D.new()
++	_obs_mat.albedo_color = Color(0.16, 0.17, 0.19)
++	_obs_mat.roughness = 0.9
++
++
++func _build_environment() -> void:
++	var we := WorldEnvironment.new()
++	var env := Environment.new()
++	env.background_mode = Environment.BG_COLOR
++	env.background_color = Color(0.01, 0.01, 0.015)
++	env.ambient_light_source = Environment.AMBIENT_SOURCE_COLOR
++	env.ambient_light_color = Color(0.55, 0.6, 0.7)
++	env.ambient_light_energy = 0.08
++	env.tonemap_mode = Environment.TONE_MAPPER_FILMIC
++	we.environment = env
++	we.name = "WorldEnvironment"
++	add_child(we)
++
++
++func _build_observation_room() -> void:
++	var root := _group("ObservationRoom")
++	var w := OBS_SIZE.x
++	var h := OBS_SIZE.y
++	var d := OBS_SIZE.z
++	_box(root, "Floor", Vector3(w, 0.1, d), Vector3(0, -0.05, d * 0.5), _obs_mat)
++	_box(root, "Ceiling", Vector3(w, 0.1, d), Vector3(0, h + 0.05, d * 0.5), _obs_mat)
++	_box(root, "BackWall", Vector3(w, h, WALL_THICKNESS), Vector3(0, h * 0.5, d + WALL_THICKNESS * 0.5), _obs_mat)
++	_box(root, "WallLeft", Vector3(WALL_THICKNESS, h, d), Vector3(-w * 0.5 - WALL_THICKNESS * 0.5, h * 0.5, d * 0.5), _obs_mat)
++	_box(root, "WallRight", Vector3(WALL_THICKNESS, h, d), Vector3(w * 0.5 + WALL_THICKNESS * 0.5, h * 0.5, d * 0.5), _obs_mat)
++	# front wall pieces beside the glass (observation room is wider than the glass)
++	var side := (w - GLASS_WIDTH) * 0.5
++	for s in [-1.0, 1.0]:
++		_box(root, "FrontWall%s" % ("L" if s < 0 else "R"), Vector3(side, h, WALL_THICKNESS),
++			Vector3(s * (GLASS_WIDTH * 0.5 + side * 0.5), h * 0.5, 0.0), _obs_mat)
++	# The standing zone spans the glass width: from the room's side strips beside the glass (x beyond +-3 m) the side
++	# walls of the performer room hide the far corners of the performer zone at close range (measured in the M5 test).
++	observer_zone_rect = Rect2(-GLASS_WIDTH * 0.5, OBSERVER_MIN_DIST, GLASS_WIDTH, OBSERVER_MAX_DIST - OBSERVER_MIN_DIST)
++
++
++func _build_glass_wall() -> void:
++	var root := _group("GlassWall")
++	var h := OBS_SIZE.y
++	# header above the glass
++	_box(root, "Header", Vector3(GLASS_WIDTH, h - GLASS_HEIGHT, WALL_THICKNESS), Vector3(0, (GLASS_HEIGHT + h) * 0.5, 0), _obs_mat)
++	# sill
++	var sill_mat := StandardMaterial3D.new()
++	sill_mat.albedo_color = Color(0.08, 0.08, 0.09)
++	sill_mat.metallic = 0.6
++	sill_mat.roughness = 0.4
++	_box(root, "Sill", Vector3(GLASS_WIDTH, SILL_HEIGHT, WALL_THICKNESS), Vector3(0, SILL_HEIGHT * 0.5, 0), sill_mat)
++	# frame bars only at the far left and right; nothing crosses the performer zone
++	for s in [-1.0, 1.0]:
++		_box(root, "FrameBar%s" % ("L" if s < 0 else "R"), Vector3(FRAME_BAR_WIDTH, GLASS_HEIGHT, WALL_THICKNESS),
++			Vector3(s * (GLASS_WIDTH * 0.5 - FRAME_BAR_WIDTH * 0.5), GLASS_HEIGHT * 0.5, 0), sill_mat)
++	# the glass pane: nearly clear, slight edge tint, very low reflectivity
++	var glass_mat := StandardMaterial3D.new()
++	glass_mat.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
++	glass_mat.albedo_color = Color(0.75, 0.88, 0.9, 0.06)
++	glass_mat.roughness = 0.05
++	glass_mat.metallic_specular = 0.08
++	glass_mat.cull_mode = BaseMaterial3D.CULL_DISABLED
++	glass_mat.rim_enabled = true
++	glass_mat.rim = 0.15
++	glass_mat.rim_tint = 0.8
++	var pane_w := GLASS_WIDTH - FRAME_BAR_WIDTH * 2.0
++	var pane_h := GLASS_HEIGHT - SILL_HEIGHT
++	glass_body = StaticBody3D.new()
++	glass_body.name = "Glass"
++	glass_body.collision_layer = 1 | GLASS_LAYER_BIT
++	glass_body.position = Vector3(0, SILL_HEIGHT + pane_h * 0.5, 0)
++	glass_body.add_to_group(&"glass_room_glass")
++	root.add_child(glass_body)
++	var mi := MeshInstance3D.new()
++	var bm := BoxMesh.new()
++	bm.size = Vector3(pane_w, pane_h, GLASS_THICKNESS)
++	mi.mesh = bm
++	mi.material_override = glass_mat
++	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
++	glass_body.add_child(mi)
++	var cs := CollisionShape3D.new()
++	var shape := BoxShape3D.new()
++	shape.size = bm.size
++	cs.shape = shape
++	glass_body.add_child(cs)
++
++
++func _build_performer_room() -> void:
++	var root := _group("PerformerRoom")
++	var w := PERF_SIZE.x
++	var h := PERF_SIZE.y
++	var d := PERF_SIZE.z
++	_box(root, "Floor", Vector3(w, 0.1, d), Vector3(0, -0.05, -d * 0.5), _wall_mat)
++	_box(root, "Ceiling", Vector3(w, 0.1, d), Vector3(0, h + 0.05, -d * 0.5), _wall_mat)
++	_box(root, "BackWall", Vector3(w, h, WALL_THICKNESS), Vector3(0, h * 0.5, -d - WALL_THICKNESS * 0.5), _wall_mat)
++	_box(root, "WallLeft", Vector3(WALL_THICKNESS, h, d), Vector3(-w * 0.5 - WALL_THICKNESS * 0.5, h * 0.5, -d * 0.5), _wall_mat)
++	_box(root, "WallRight", Vector3(WALL_THICKNESS, h, d), Vector3(w * 0.5 + WALL_THICKNESS * 0.5, h * 0.5, -d * 0.5), _wall_mat)
++	# performer zone and its subtle floor line
++	var zx := ZONE_SIZE.x
++	var zz := ZONE_SIZE.y
++	var z0 := -ZONE_GLASS_GAP - zz
++	performer_zone_rect = Rect2(-zx * 0.5, z0, zx, zz)
++	var line_mat := StandardMaterial3D.new()
++	line_mat.albedo_color = Color(0.62, 0.6, 0.52)
++	line_mat.roughness = 0.9
++	var t := 0.03
++	var cz := z0 + zz * 0.5
++	_mesh_only(root, "ZoneLineFront", Vector3(zx, 0.004, t), Vector3(0, 0.002, -ZONE_GLASS_GAP), line_mat)
++	_mesh_only(root, "ZoneLineBack", Vector3(zx, 0.004, t), Vector3(0, 0.002, z0), line_mat)
++	_mesh_only(root, "ZoneLineL", Vector3(t, 0.004, zz), Vector3(-zx * 0.5, 0.002, cz), line_mat)
++	_mesh_only(root, "ZoneLineR", Vector3(t, 0.004, zz), Vector3(zx * 0.5, 0.002, cz), line_mat)
++
++
++func _build_lights() -> void:
++	var root := _group("Lights")
++	var zone_center := Vector3(0, 0.9, performer_zone_rect.get_center().y)
++	# stage key: soft, even, above-front (on the performer side of the glass), no hard shadows over the hands
++	var key := SpotLight3D.new()
++	key.name = "StageKey"
++	key.light_color = Color(1.0, 0.96, 0.9)
++	key.light_energy = 6.0
++	key.spot_range = 7.0
++	key.spot_angle = 55.0
++	key.spot_angle_attenuation = 0.6
++	key.light_size = 0.6
++	key.shadow_enabled = true
++	key.shadow_blur = 3.0
++	root.add_child(key)
++	key.position = Vector3(0, 3.05, -0.35)
++	key.look_at_from_position(key.position, zone_center)
++	var fill := OmniLight3D.new()
++	fill.name = "StageFill"
++	fill.light_color = Color(0.9, 0.92, 1.0)
++	fill.light_energy = 0.6
++	fill.omni_range = 5.0
++	fill.position = Vector3(0, 2.6, -1.0)
++	root.add_child(fill)
++	# two cool rim lights from behind to separate the silhouette
++	for s in [-1.0, 1.0]:
++		var rim := SpotLight3D.new()
++		rim.name = "StageRim%s" % ("L" if s < 0 else "R")
++		rim.light_color = Color(0.55, 0.72, 1.0)
++		rim.light_energy = 4.0
++		rim.spot_range = 6.0
++		rim.spot_angle = 35.0
++		root.add_child(rim)
++		rim.position = Vector3(s * 2.7, 2.9, -PERF_SIZE.z + 0.3)
++		rim.look_at_from_position(rim.position, zone_center + Vector3(0, 0.4, 0))
++	# observation room: dim, cold, low practicals
++	for i in 3:
++		var p := OmniLight3D.new()
++		p.name = "ObsPractical%d" % i
++		p.light_color = Color(0.55, 0.65, 0.8)
++		p.light_energy = 0.25
++		p.omni_range = 3.0
++		p.position = Vector3(-3.0 + i * 3.0, 2.9, OBS_SIZE.z - 0.5)
++		root.add_child(p)
++
++
++func _build_doors() -> void:
++	# D14: fade/teleport first; the doors are closed set dressing that marks where the performer leaves and enters.
++	var root := _group("Doors")
++	var door_scene := load("res://assets/the_exit_room/doors/door_standard.glb") as PackedScene
++	var obs_door := Transform3D(Basis(Vector3.UP, -PI * 0.5), Vector3(OBS_SIZE.x * 0.5, 0.0, OBS_SIZE.z - 1.2))
++	var perf_door := Transform3D(Basis(Vector3.UP, -PI * 0.5), Vector3(PERF_SIZE.x * 0.5, 0.0, -PERF_SIZE.z + 0.9))
++	for pair in [["ObservationDoor", obs_door], ["PerformerDoor", perf_door]]:
++		var holder := Node3D.new()
++		holder.name = pair[0]
++		holder.transform = pair[1]
++		root.add_child(holder)
++		if door_scene != null:
++			holder.add_child(door_scene.instantiate())
++	# where the performer is placed while out of sight, and where they appear in the performer room
++	performer_transit_out = Transform3D(Basis(), obs_door.origin + Vector3(-0.8, 0, 0))
++	performer_transit_in = Transform3D(Basis(), perf_door.origin + Vector3(-0.8, 0, 0))
++
++
++func _build_markers() -> void:
++	var c := performer_zone_rect.get_center()
++	performer_spawn = Transform3D(Basis(), Vector3(c.x, 0.0, c.y))   # identity basis faces +Z: toward the glass
++	observer_spawns.clear()
++	var facing := Basis(Vector3.UP, PI)   # observers face -Z, toward the glass
++	for x in [-1.5, -0.5, 0.5, 1.5]:
++		observer_spawns.append(Transform3D(facing, Vector3(x, 0.0, 3.5)))
++
++
++func _spawn_preview() -> void:
++	var mannequin := (load("res://Player/character_base.tscn") as PackedScene).instantiate() as Node3D
++	mannequin.name = "PerformerMannequin"
++	mannequin.transform = performer_spawn
++	add_child(mannequin)
++	preview_player = (load("res://Player/player.tscn") as PackedScene).instantiate() as Node3D
++	preview_player.transform = observer_spawns[1]
++	preview_player.position.y = 1.0
++	add_child(preview_player)
++
++
++# --- helpers ---------------------------------------------------------------------------------------------------
++
++func _group(n: String) -> Node3D:
++	var g := Node3D.new()
++	g.name = n
++	add_child(g)
++	return g
++
++
++func _box(parent: Node3D, n: String, size: Vector3, pos: Vector3, mat: Material) -> StaticBody3D:
++	var body := StaticBody3D.new()
++	body.name = n
++	body.position = pos
++	parent.add_child(body)
++	var mi := MeshInstance3D.new()
++	var bm := BoxMesh.new()
++	bm.size = size
++	mi.mesh = bm
++	mi.material_override = mat
++	body.add_child(mi)
++	var cs := CollisionShape3D.new()
++	var shape := BoxShape3D.new()
++	shape.size = size
++	cs.shape = shape
++	body.add_child(cs)
++	return body
++
++
++func _mesh_only(parent: Node3D, n: String, size: Vector3, pos: Vector3, mat: Material) -> void:
++	var mi := MeshInstance3D.new()
++	mi.name = n
++	var bm := BoxMesh.new()
++	bm.size = size
++	mi.mesh = bm
++	mi.material_override = mat
++	mi.position = pos
++	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
++	parent.add_child(mi)
+diff --git a/Levels/Glass Room/Scripts/glass_room_environment.gd.uid b/Levels/Glass Room/Scripts/glass_room_environment.gd.uid
+new file mode 100644
+index 0000000..e7dcf2e
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_environment.gd.uid	
+@@ -0,0 +1 @@
++uid://btrmag1epj2nx
+diff --git a/assets/glass_room/materials/grid_wall.gdshader b/assets/glass_room/materials/grid_wall.gdshader
+new file mode 100644
+index 0000000..9ffc623
+--- /dev/null
++++ b/assets/glass_room/materials/grid_wall.gdshader
+@@ -0,0 +1,26 @@
++shader_type spatial;
++// Matte mid-grey stage surface with a very faint world-space grid, so the performer room has depth
++// without anything that competes with the performer's silhouette (DESIGN.md 1.2).
++
++uniform vec3 base_color : source_color = vec3(0.42, 0.43, 0.45);
++uniform vec3 line_color : source_color = vec3(0.36, 0.37, 0.39);
++uniform float cell_size = 0.5;
++uniform float line_width = 0.012;
++
++varying vec3 world_pos;
++varying vec3 world_normal;
++
++void vertex() {
++	world_pos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
++	world_normal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
++}
++
++void fragment() {
++	vec3 n = abs(world_normal);
++	vec2 p = n.y > 0.5 ? world_pos.xz : (n.x > 0.5 ? world_pos.zy : world_pos.xy);
++	vec2 g = abs(fract(p / cell_size + 0.5) - 0.5) * cell_size;
++	float line = 1.0 - smoothstep(0.0, line_width, min(g.x, g.y));
++	ALBEDO = mix(base_color, line_color, line);
++	ROUGHNESS = 0.95;
++	SPECULAR = 0.2;
++}
+diff --git a/assets/glass_room/materials/grid_wall.gdshader.uid b/assets/glass_room/materials/grid_wall.gdshader.uid
+new file mode 100644
+index 0000000..14bfefa
+--- /dev/null
++++ b/assets/glass_room/materials/grid_wall.gdshader.uid
+@@ -0,0 +1 @@
++uid://cfl48bmduy3q6
+diff --git a/tests/glass_room_environment_test.gd b/tests/glass_room_environment_test.gd
+new file mode 100644
+index 0000000..f91fc9f
+--- /dev/null
++++ b/tests/glass_room_environment_test.gd
+@@ -0,0 +1,147 @@
++extends SceneTree
++## Milestone M5: the Glass Room environment. Geometry, the glass, the visibility of the performer's hands and feet
++## from every observer standing spot (rays that ignore only the glass), lights, doors, markers and audio buses.
++## Run with: godot --headless --path . --script res://tests/glass_room_environment_test.gd
++
++var passed := 0
++var failed := 0
++
++
++func _init() -> void:
++	call_deferred("_run")
++
++
++func _run() -> void:
++	var scene := (load("res://Levels/Glass Room/Scenes/glass_room.tscn") as PackedScene).instantiate() as GlassRoomEnvironment
++	scene.spawn_preview_player = false
++	root.add_child(scene)
++	for i in 3:
++		await physics_frame
++
++	# --- layout ---
++	_check(is_equal_approx(GlassRoomEnvironment.GLASS_WIDTH, 6.0) and is_equal_approx(GlassRoomEnvironment.GLASS_HEIGHT, 2.9), "glass is 6.0 x 2.9 m")
++	var zr := scene.performer_zone_rect
++	_check(is_equal_approx(zr.size.x, 4.0) and is_equal_approx(zr.size.y, 3.5), "performer zone is 4.0 x 3.5 m")
++	_check(zr.end.y <= 0.0 and zr.position.y >= -GlassRoomEnvironment.PERF_SIZE.z and absf(zr.position.x) <= GlassRoomEnvironment.PERF_SIZE.x * 0.5, "performer zone lies inside the performer room")
++	_check(absf(zr.position.x) <= GlassRoomEnvironment.GLASS_WIDTH * 0.5 - GlassRoomEnvironment.FRAME_BAR_WIDTH, "no frame bar crosses the performer zone")
++	_check(scene.is_in_performer_zone(scene.performer_spawn.origin), "performer spawn is inside the zone")
++	_check(scene.performer_spawn.basis.z.dot(Vector3.BACK) > 0.99, "performer spawn faces the glass (+Z)")
++	_check(scene.observer_spawns.size() >= 4, "at least 4 observer spawns")
++	var obs_ok := true
++	for t in scene.observer_spawns:
++		obs_ok = obs_ok and t.origin.z > 0.0 and scene.observer_zone_rect.has_point(Vector2(t.origin.x, t.origin.z)) and t.basis.z.dot(Vector3.FORWARD) > 0.99
++	_check(obs_ok, "observer spawns are in the standing zone, facing the glass")
++	_check(scene.performer_transit_out.origin.z > 0.0 and scene.performer_transit_in.origin.z < 0.0, "transit points: one beside each door, one per room")
++	_check(scene.find_child("ObservationDoor", true, false) != null and scene.find_child("PerformerDoor", true, false) != null, "both doors exist")
++
++	# --- glass ---
++	var space := scene.get_world_3d().direct_space_state
++	var glass := scene.glass_body
++	_check(glass != null and glass.collision_layer & 1 != 0, "glass blocks bodies and the camera arm (layer 1)")
++	var hit := _ray(space, Vector3(0, 1.0, 2.0), Vector3(0, 1.0, -2.0), [])
++	_check(not hit.is_empty() and hit.collider == glass, "a ray from the observers to the performer hits the glass first")
++	var glass_bottom := glass.position.y - (GlassRoomEnvironment.GLASS_HEIGHT - GlassRoomEnvironment.SILL_HEIGHT) * 0.5
++	_check(glass_bottom <= 0.06, "the glass starts at floor level (bottom at %.3f m)" % glass_bottom)
++	var gm := (glass.get_child(0) as MeshInstance3D).material_override as StandardMaterial3D
++	_check(gm.transparency != BaseMaterial3D.TRANSPARENCY_DISABLED and gm.albedo_color.a <= 0.1, "glass is nearly clear (alpha %.2f)" % gm.albedo_color.a)
++
++	# --- visibility: hands and feet from every observer spot ---
++	var targets: Array[Vector3] = []
++	var cx := zr.get_center().x
++	for zf in [0.1, 0.5, 0.9]:
++		for xf in [0.1, 0.5, 0.9]:
++			var base := Vector3(zr.position.x + zr.size.x * xf, 0.0, zr.position.y + zr.size.y * zf)
++			targets.append(base + Vector3(0, 0.06, 0))            # feet
++			targets.append(base + Vector3(-0.45, 1.0, 0.25))      # hand at the hip
++			targets.append(base + Vector3(0.45, 1.5, 0.25))       # hand at the chest
++			targets.append(base + Vector3(0.3, 2.15, 0.1))        # raised hand
++	var spots := scene.observer_sample_points(0.5)
++	var blocked := 0
++	var first_block := ""
++	for eye in spots:
++		for tgt in targets:
++			var h := _ray(space, eye, tgt, [glass.get_rid()])
++			if not h.is_empty():
++				blocked += 1
++				if first_block == "":
++					first_block = "%s -> %s blocked by %s" % [eye, tgt, h.collider.name]
++	_check(blocked == 0, "hands and feet visible from all %d observer spots (%d rays, %d blocked) %s" % [spots.size(), spots.size() * targets.size(), blocked, first_block])
++	# crouched observer too
++	var low_blocked := 0
++	for eye in scene.observer_sample_points(1.0):
++		for tgt in targets:
++			if not _ray(space, eye - Vector3(0, 0.6, 0), tgt, [glass.get_rid()]).is_empty():
++				low_blocked += 1
++	_check(low_blocked == 0, "also visible from crouched observer eyes (%d blocked)" % low_blocked)
++
++	# --- the rooms are closed: no ray from inside escapes ---
++	var escapes := 0
++	for dir in [Vector3.LEFT, Vector3.RIGHT, Vector3.FORWARD, Vector3.BACK, Vector3.UP, Vector3.DOWN]:
++		for origin in [Vector3(0, 1.2, 3.0), Vector3(0, 1.2, -2.5)]:
++			if _ray(space, origin, origin + dir * 30.0, []).is_empty():
++				escapes += 1
++	_check(escapes == 0, "both rooms are closed (no ray escapes)")
++	var between := _ray(space, Vector3(3.5, 1.2, 1.0), Vector3(3.5, 1.2, -1.0), [])
++	_check(not between.is_empty() and between.collider != glass, "the observation room is walled beside the glass")
++
++	# --- lights ---
++	_check(scene.find_child("StageKey", true, false) is SpotLight3D, "stage key light")
++	_check(scene.find_child("StageRimL", true, false) is SpotLight3D and scene.find_child("StageRimR", true, false) is SpotLight3D, "two rim lights")
++	var key := scene.find_child("StageKey", true, false) as SpotLight3D
++	var aim := -key.global_transform.basis.z
++	_check(key.global_position.z < 0.0 and aim.dot((Vector3(0, 0.9, zr.get_center().y) - key.global_position).normalized()) > 0.99, "key light sits on the stage side and aims at the zone")
++	var stage_e := key.light_energy
++	var obs_max := 0.0
++	for n in scene.find_children("ObsPractical*", "OmniLight3D", true, false):
++		obs_max = maxf(obs_max, (n as OmniLight3D).light_energy)
++	_check(obs_max > 0.0 and obs_max < stage_e * 0.1, "observation room is dim compared with the stage")
++
++	# --- audio buses ---
++	var o := AudioServer.get_bus_index(GlassRoomAudio.OBSERVATION)
++	var p := AudioServer.get_bus_index(GlassRoomAudio.PERFORMER)
++	var g := AudioServer.get_bus_index(GlassRoomAudio.THROUGH_GLASS)
++	_check(o != -1 and p != -1 and g != -1, "three Glass Room buses exist")
++	_check(AudioServer.get_bus_send(g) == GlassRoomAudio.OBSERVATION, "through-glass bus feeds the observation bus")
++	_check(AudioServer.get_bus_effect_count(g) == 1 and AudioServer.get_bus_effect(g, 0) is AudioEffectLowPassFilter, "through-glass bus is low-passed")
++	_check(AudioServer.get_bus_send(p) == &"Master" and AudioServer.get_bus_send(o) == &"Master", "performer and observation buses go to Master")
++	var count := AudioServer.bus_count
++	GlassRoomAudio.ensure_buses()
++	_check(AudioServer.bus_count == count and AudioServer.get_bus_effect_count(g) == 1, "creating the buses twice changes nothing")
++	_check(GlassRoomAudio.observation_room_bus(true) == &"" and GlassRoomAudio.performer_room_bus(true) == GlassRoomAudio.PERFORMER, "the performer hears no observation-room sound")
++	_check(GlassRoomAudio.performer_room_bus(false) == GlassRoomAudio.THROUGH_GLASS, "observers hear the stage through the glass")
++
++	scene.queue_free()
++	await process_frame
++
++	# --- preview scene builds with a real player ---
++	var preview := (load("res://Levels/Glass Room/Scenes/glass_room.tscn") as PackedScene).instantiate() as GlassRoomEnvironment
++	root.add_child(preview)
++	for i in 60:
++		await physics_frame
++	var pp := preview.preview_player
++	_check(pp != null and pp.global_position.z > 0.0 and pp.global_position.y > -0.2 and pp.global_position.y < 1.2, "preview player stands in the observation room (y %.2f)" % (pp.global_position.y if pp else -99.0))
++	_check(preview.find_child("PerformerMannequin", true, false) != null, "a mannequin stands in the performer zone")
++	# walk the player into the glass and confirm it stops
++	var body := pp as CharacterBody3D
++	var at_glass := Transform3D(Basis(), Vector3(0, body.global_position.y, 0.6))
++	_check(body.test_move(at_glass, Vector3(0, 0, -1.2)), "the player cannot walk through the glass")
++	var beside := Transform3D(Basis(), Vector3(3.5, body.global_position.y, 0.6))
++	_check(body.test_move(beside, Vector3(0, 0, -1.2)), "the player cannot walk through the wall beside the glass")
++
++	print("\nglass_room_environment_test: %d passed, %d failed" % [passed, failed])
++	quit(1 if failed > 0 else 0)
++
++
++func _ray(space: PhysicsDirectSpaceState3D, from: Vector3, to: Vector3, exclude: Array) -> Dictionary:
++	var q := PhysicsRayQueryParameters3D.create(from, to)
++	q.exclude = exclude
++	return space.intersect_ray(q)
++
++
++func _check(ok: bool, what: String) -> void:
++	if ok:
++		passed += 1
++		print("  ok   ", what)
++	else:
++		failed += 1
++		print("  FAIL ", what)
+diff --git a/tests/glass_room_environment_test.gd.uid b/tests/glass_room_environment_test.gd.uid
+new file mode 100644
+index 0000000..1533b5f
+--- /dev/null
++++ b/tests/glass_room_environment_test.gd.uid
+@@ -0,0 +1 @@
++uid://cwgnx0xjcyq2f

@@ -1,0 +1,169 @@
+From d505959e53bafb1a20c421a104e44f7bca66679e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 10 Dec 2026 21:38:17 +0000
+Subject: [PATCH] Exit Room map: free-standing two-sided billboard in start
+ room, hide start room marking
+
+---
+ Gameplay/level_describer.gd                | 74 ++++++++++++++++------
+ Levels/The Exit Room/building_generator.gd |  2 +-
+ 2 files changed, 55 insertions(+), 21 deletions(-)
+
+diff --git a/Gameplay/level_describer.gd b/Gameplay/level_describer.gd
+index a9a9aec..cf96c01 100644
+--- a/Gameplay/level_describer.gd
++++ b/Gameplay/level_describer.gd
+@@ -27,12 +27,12 @@ func build(level: Node3D, title: String, body: String, layout := "text") -> void
+ 	var space := level.get_world_3d().direct_space_state
+ 	var exclude := _body_rids()
+ 
+-	var placement := _pick_wall(space, cam, exclude)
+ 	if layout == "map":
+ 		var generator := _find_generator(level)
+ 		if generator != null:
+-			_make_building_map(placement, generator, title, body)
++			_make_building_map(generator, title, body)
+ 			return
++	var placement := _pick_wall(space, cam, exclude)
+ 	var plan := _draw_plan(space, level, player.global_position, exclude)
+ 	_make_board(placement, plan, title, body)
+ 
+@@ -154,10 +154,14 @@ const MAP_PIXELS := 512
+ const MAP_METERS := 2.0
+ 
+ const COLOR_ROOM := Color(0.36, 0.42, 0.52)
+-const COLOR_START := Color(0.2, 0.85, 0.35)
+ const COLOR_COURTYARD := Color(0.12, 0.14, 0.17)
+ const COLOR_MAP_BG := Color(0.05, 0.06, 0.08)
+ 
++const BOARD_SIZE := Vector2(2.6, 2.85)   # frame size before scaling
++const BOARD_SCALE := 0.85                # 2.21 x 2.42 m: fits the 3 m interior with a stand under it
++const STAND_HEIGHT := 0.45               # gap between the floor and the bottom of the board
++const POST_SIZE := 0.12
++
+ 
+ func _find_generator(level: Node) -> Node:
+ 	for n in level.find_children("*", "Node3D", true, false):
+@@ -166,9 +170,10 @@ func _find_generator(level: Node) -> Node:
+ 	return null
+ 
+ 
+-## One square per room (the courtyard hole left empty). Doors, traps and the exit are NOT shown:
+-## the map is the building's shape and the room names, nothing that gives the way out away.
+-func _make_building_map(placement: Transform3D, gen: Node, title: String, hint: String) -> void:
++## A free-standing, two-sided billboard in the middle of the start room, so nothing is cut off by a wall.
++## One square per room (the courtyard hole left empty). The start room is NOT marked, and doors, traps and
++## the exit are NOT shown: the map is the building's shape and the room names, nothing that gives the way out away.
++func _make_building_map(gen: Node, title: String, hint: String) -> void:
+ 	var n: int = gen.get("rooms_per_side")
+ 	var px := float(MAP_PIXELS) / n
+ 	var img := Image.create_empty(MAP_PIXELS, MAP_PIXELS, false, Image.FORMAT_RGBA8)
+@@ -177,10 +182,9 @@ func _make_building_map(placement: Transform3D, gen: Node, title: String, hint:
+ 	var labels: Array[Dictionary] = []
+ 	for rd in gen.get("room_list"):
+ 		var c: Vector2i = rd.coord
+-		var color := COLOR_START if c == start else COLOR_ROOM
+ 		var x0 := int(c.x * px) + 4
+ 		var y0 := int(c.y * px) + 4
+-		img.fill_rect(Rect2i(x0, y0, int(px) - 8, int(px) - 8), color)
++		img.fill_rect(Rect2i(x0, y0, int(px) - 8, int(px) - 8), COLOR_ROOM)
+ 		labels.append({"text": rd.label, "col": c.x, "row": c.y})
+ 	if bool(gen.get("has_hole")):
+ 		var h: Vector2i = gen.get("hole_room")
+@@ -188,19 +192,51 @@ func _make_building_map(placement: Transform3D, gen: Node, title: String, hint:
+ 			img.fill_rect(Rect2i(int(h.x * px) + 4, int(h.y * px) + 4, int(px) - 8, int(px) - 8), COLOR_COURTYARD)
+ 	var tex := ImageTexture.create_from_image(img)
+ 
++	# the middle of the start room's floor
++	var centre: Vector3 = gen.call("get_room_floor_center", (gen.get("rooms") as Dictionary)[start])
++
+ 	var root := Node3D.new()
+ 	root.name = "Board"
+ 	add_child(root)
+-	root.global_transform = placement
++	root.global_position = centre
++
++	# the stand: two posts and a base
++	var post_mat_color := Color(0.18, 0.19, 0.22)
++	for sx in [-0.8, 0.8]:
++		var post := MeshInstance3D.new()
++		post.mesh = _box(Vector3(POST_SIZE, STAND_HEIGHT + 0.3, POST_SIZE), post_mat_color)
++		post.position = Vector3(sx * BOARD_SCALE, (STAND_HEIGHT + 0.3) * 0.5, 0.0)
++		root.add_child(post)
++	var base := MeshInstance3D.new()
++	base.mesh = _box(Vector3(2.4 * BOARD_SCALE, 0.06, 0.7), post_mat_color)
++	base.position = Vector3(0, 0.03, 0)
++	root.add_child(base)
++
++	# the board itself, scaled to fit under the ceiling
++	var board := Node3D.new()
++	board.name = "Panel"
++	board.scale = Vector3.ONE * BOARD_SCALE
++	board.position = Vector3(0, STAND_HEIGHT + BOARD_SIZE.y * BOARD_SCALE * 0.5, 0)
++	root.add_child(board)
+ 
+ 	var frame := MeshInstance3D.new()
+-	frame.mesh = _box(Vector3(2.6, 2.85, 0.06), Color(0.30, 0.20, 0.12))
+-	frame.position = Vector3(0, 0.0, 0.03)
+-	root.add_child(frame)
++	frame.mesh = _box(Vector3(BOARD_SIZE.x, BOARD_SIZE.y, 0.12), Color(0.30, 0.20, 0.12))
++	board.add_child(frame)
++
++	# the same face on both sides, so it reads from anywhere in the room
++	for side in 2:
++		var face := Node3D.new()
++		face.name = "Face%d" % side
++		face.rotation.y = PI * side
++		board.add_child(face)
++		_fill_map_face(face, tex, n, labels, title, hint)
++
++
++func _fill_map_face(face: Node3D, tex: ImageTexture, n: int, labels: Array[Dictionary], title: String, hint: String) -> void:
+ 	var backing := MeshInstance3D.new()
+ 	backing.mesh = _box(Vector3(2.44, 2.69, 0.02), COLOR_MAP_BG)
+ 	backing.position = Vector3(0, 0.0, 0.065)
+-	root.add_child(backing)
++	face.add_child(backing)
+ 
+ 	var sprite := Sprite3D.new()
+ 	sprite.texture = tex
+@@ -208,18 +244,16 @@ func _make_building_map(placement: Transform3D, gen: Node, title: String, hint:
+ 	sprite.shaded = false
+ 	sprite.texture_filter = BaseMaterial3D.TEXTURE_FILTER_NEAREST
+ 	sprite.position = Vector3(0, -0.06, 0.08)
+-	root.add_child(sprite)
++	face.add_child(sprite)
+ 
+-	root.add_child(_label(title, 44, Vector3(0, 1.36, 0.08), 1400, HORIZONTAL_ALIGNMENT_CENTER, Color(1.0, 0.82, 0.35)))
+-	root.add_child(_label(hint, 20, Vector3(0, -1.1, 0.08), 1500, HORIZONTAL_ALIGNMENT_CENTER, Color(0.78, 0.82, 0.9)))
+-	root.add_child(_label("N", 30, Vector3(1.12, 1.12, 0.08), 100, HORIZONTAL_ALIGNMENT_CENTER, Color(0.9, 0.9, 1.0)))
++	face.add_child(_label(title, 44, Vector3(0, 1.36, 0.08), 1400, HORIZONTAL_ALIGNMENT_CENTER, Color(1.0, 0.82, 0.35)))
++	face.add_child(_label(hint, 20, Vector3(0, -1.1, 0.08), 1500, HORIZONTAL_ALIGNMENT_CENTER, Color(0.78, 0.82, 0.9)))
++	face.add_child(_label("N", 30, Vector3(1.12, 1.12, 0.08), 100, HORIZONTAL_ALIGNMENT_CENTER, Color(0.9, 0.9, 1.0)))
+ 
+ 	var cell_m := MAP_METERS / n
+ 	for l in labels:
+ 		var pos := Vector3(-MAP_METERS * 0.5 + (l["col"] + 0.5) * cell_m, -0.06 + MAP_METERS * 0.5 - (l["row"] + 0.5) * cell_m, 0.09)
+-		root.add_child(_label(str(l["text"]), 22, pos + Vector3(0, 0.05, 0), 200, HORIZONTAL_ALIGNMENT_CENTER, Color(0.97, 0.98, 1.0)))
+-	var sc := Vector3(-MAP_METERS * 0.5 + (start.x + 0.5) * cell_m, -0.06 + MAP_METERS * 0.5 - (start.y + 0.5) * cell_m - 0.09, 0.09)
+-	root.add_child(_label("START", 16, sc, 200, HORIZONTAL_ALIGNMENT_CENTER, Color(0.02, 0.1, 0.04)))
++		face.add_child(_label(str(l["text"]), 22, pos + Vector3(0, 0.05, 0), 200, HORIZONTAL_ALIGNMENT_CENTER, Color(0.97, 0.98, 1.0)))
+ 
+ 
+ # ------------------------------------------------------------------ the board itself
+diff --git a/Levels/The Exit Room/building_generator.gd b/Levels/The Exit Room/building_generator.gd
+index 30eb6a7..b5b32e5 100644
+--- a/Levels/The Exit Room/building_generator.gd	
++++ b/Levels/The Exit Room/building_generator.gd	
+@@ -936,7 +936,7 @@ func _finish(doors: Array[Node3D]) -> void:
+ 	for c in rooms[start_room].cells:
+ 		spawn_points.append(_gm.to_global(_gm.map_to_local(Vector3i(c.x, 0, c.y)) + Vector3(0, 0.1, 0)))
+ 	if player != null:
+-		player.global_position = spawn_points[spawn_points.size() / 2]
++		player.global_position = spawn_points[1]      # not the middle cell: the level board stands there
+ 
+ 
+ func _sit_on_base_floor() -> void:
+-- 
+2.43.0
+

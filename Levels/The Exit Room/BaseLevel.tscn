@@ -36,9 +36,11 @@ size = Vector3(100, 0.5, 100)
 script = ExtResource("2_fq6q4")
 base_floor = NodePath("../Floor")
 player = NodePath("../Player")
-point_budget = 70
-min_route_margin = 15
+point_budget = 90
+min_route_margin = 10
 door_cost = 5
+door_cost_min = 3
+door_cost_max = 8
 point_scale = 5
 minigame_fraction = 0.0
 

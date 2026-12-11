@@ -1,0 +1,327 @@
+From 9401f506edb8a880215ba40f92cda48052ecf71e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 9 Dec 2026 09:10:10 +0000
+Subject: [PATCH] Add LAN/same-PC test lobby (no Steam needed)
+
+---
+ networking/local_lobby.gd | 147 ++++++++++++++++++++++++++++++++++++++
+ networking/net_players.gd |   4 +-
+ project.godot             |   1 +
+ ui/menus/lobby_menu.gd    |   4 +-
+ ui/menus/start_scene.gd   |  53 +++++++-------
+ 5 files changed, 179 insertions(+), 30 deletions(-)
+ create mode 100644 networking/local_lobby.gd
+
+diff --git a/networking/local_lobby.gd b/networking/local_lobby.gd
+new file mode 100644
+index 0000000..7135912
+--- /dev/null
++++ b/networking/local_lobby.gd
+@@ -0,0 +1,147 @@
++extends Node
++## LAN / same-PC test lobby: the same job as SteamLobby, but over a plain ENet connection,
++## so you can test networking with two game windows and NO Steam, GodotSteam or extension.
++##   Host:  press Host.            (the room shows "LAN  /  <port>")
++##   Join:  type the host's IP in the lobby box (empty = 127.0.0.1, this PC) and press Join.
++## Everything after "Start" (NetPlayers, the three levels) is identical to the Steam path.
++
++signal lobby_changed(players: Array, lobby_id: String, is_host: bool)
++signal lobby_failed(reason: String)
++signal lobby_left
++signal match_starting(level_path: String)
++
++const PORT := 24565
++const MAX_PLAYERS := 4
++
++var active := false
++var my_name := ""
++var _players: Dictionary = {}   # peer_id -> {name, ready}
++
++
++func _ready() -> void:
++	multiplayer.peer_connected.connect(_on_peer_connected)
++	multiplayer.peer_disconnected.connect(_on_peer_disconnected)
++	multiplayer.connected_to_server.connect(_on_connected_to_server)
++	multiplayer.connection_failed.connect(_on_connection_failed)
++	multiplayer.server_disconnected.connect(func() -> void:
++		if active:
++			leave()
++			lobby_failed.emit("THE HOST LEFT"))
++
++
++func host(player_name: String) -> void:
++	leave()
++	my_name = player_name
++	var peer := ENetMultiplayerPeer.new()
++	var err := peer.create_server(PORT, MAX_PLAYERS - 1)
++	if err != OK:
++		lobby_failed.emit("COULD NOT HOST ON PORT %d (ERROR %d)" % [PORT, err])
++		return
++	SteamSession.peer = peer         # so SteamSession.close() shuts it down too
++	multiplayer.multiplayer_peer = peer
++	active = true
++	_players = {1: {"name": player_name, "ready": false}}
++	_broadcast()
++
++
++func join(player_name: String, address: String) -> void:
++	leave()
++	my_name = player_name
++	var peer := ENetMultiplayerPeer.new()
++	var err := peer.create_client(address if address != "" else "127.0.0.1", PORT)
++	if err != OK:
++		lobby_failed.emit("COULD NOT CONNECT (ERROR %d)" % err)
++		return
++	SteamSession.peer = peer
++	multiplayer.multiplayer_peer = peer
++	active = true
++
++
++func leave() -> void:
++	if not active:
++		return
++	active = false
++	_players.clear()
++	SteamSession.close()
++	lobby_left.emit()
++
++
++func is_host() -> bool:
++	return active and multiplayer.multiplayer_peer != null and multiplayer.is_server()
++
++
++func set_ready(value: bool) -> void:
++	if not active:
++		return
++	if multiplayer.is_server():
++		_players[1]["ready"] = value
++		_broadcast()
++	else:
++		_h_ready.rpc_id(1, value)
++
++
++## Host only. Every machine (host included) then emits match_starting with the same level and seed.
++func start_match(level_path: String) -> void:
++	if is_host():
++		_c_start.rpc(level_path, randi())
++
++
++# ------------------------------------------------------------------ host side
++
++func _on_peer_connected(id: int) -> void:
++	if multiplayer.is_server() and active:
++		_players[id] = {"name": "Player %d" % (id % 1000), "ready": false}
++		_broadcast()
++
++
++func _on_peer_disconnected(id: int) -> void:
++	if multiplayer.is_server() and active:
++		_players.erase(id)
++		_broadcast()
++
++
++@rpc("any_peer", "reliable")
++func _h_hello(player_name: String) -> void:
++	if multiplayer.is_server() and _players.has(multiplayer.get_remote_sender_id()):
++		_players[multiplayer.get_remote_sender_id()]["name"] = player_name
++		_broadcast()
++
++
++@rpc("any_peer", "reliable")
++func _h_ready(value: bool) -> void:
++	if multiplayer.is_server() and _players.has(multiplayer.get_remote_sender_id()):
++		_players[multiplayer.get_remote_sender_id()]["ready"] = value
++		_broadcast()
++
++
++func _broadcast() -> void:
++	var list: Array = []
++	for id: int in _players:
++		list.append({"id": id, "name": str(_players[id]["name"]).to_upper(), "ready": _players[id]["ready"],
++			"host": id == 1, "ping": -1})
++	_c_lobby.rpc(list)   # call_local: the host updates its own screen too
++
++
++# ------------------------------------------------------------------ everyone
++
++@rpc("authority", "call_local", "reliable")
++func _c_lobby(list: Array) -> void:
++	lobby_changed.emit(list, "LAN  /  PORT %d" % PORT, multiplayer.is_server())
++
++
++@rpc("authority", "call_local", "reliable")
++func _c_start(level_path: String, seed_value: int) -> void:
++	SteamLobby.level_seed = seed_value   # the Exit Room reads its seed from here
++	match_starting.emit(level_path)
++
++
++func _on_connected_to_server() -> void:
++	if active:
++		_h_hello.rpc_id(1, my_name)
++
++
++func _on_connection_failed() -> void:
++	if active:
++		active = false
++		SteamSession.close()
++		lobby_failed.emit("COULD NOT REACH THE HOST")
+diff --git a/networking/net_players.gd b/networking/net_players.gd
+index e47d96e..f615912 100644
+--- a/networking/net_players.gd
++++ b/networking/net_players.gd
+@@ -80,7 +80,9 @@ func _reset() -> void:
+ 
+ 
+ func _report_loaded() -> void:
+-	var my_name := SteamManager.persona_name if SteamManager.persona_name != "" else "Player"
++	var my_name := SteamManager.persona_name
++	if my_name == "":
++		my_name = LocalLobby.my_name if LocalLobby.my_name != "" else "Player"
+ 	if multiplayer.is_server():
+ 		_mark_loaded(1, my_name)
+ 	else:
+diff --git a/project.godot b/project.godot
+index 6f3164b..748517e 100644
+--- a/project.godot
++++ b/project.godot
+@@ -21,6 +21,7 @@ SteamManager="*res://networking/steam/steam_manager.gd"
+ SteamLobby="*res://networking/steam/steam_lobby.gd"
+ SteamSession="*res://networking/steam/steam_session.gd"
+ NetPlayers="*res://networking/net_players.gd"
++LocalLobby="*res://networking/local_lobby.gd"
+ 
+ [display]
+ 
+diff --git a/ui/menus/lobby_menu.gd b/ui/menus/lobby_menu.gd
+index 2dfdc15..a5562da 100644
+--- a/ui/menus/lobby_menu.gd
++++ b/ui/menus/lobby_menu.gd
+@@ -119,8 +119,8 @@ func set_status(text: String, is_error := false) -> void:
+ 
+ func _on_join_pressed() -> void:
+ 	var lobby_id := lobby_id_edit.text.strip_edges()
+-	if lobby_id.is_empty() or not lobby_id.is_valid_int():
+-		set_status("ENTER A VALID STEAM LOBBY ID", true)
++	if not lobby_id.is_empty() and not lobby_id.is_valid_int() and not lobby_id.is_valid_ip_address():
++		set_status("ENTER A STEAM LOBBY ID OR AN IP ADDRESS", true)
+ 		return
+ 	join_requested.emit(_player_name(), lobby_id)
+ 
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index bed336d..9b199b7 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -7,7 +7,6 @@ extends Node
+ @export_file("*.tscn") var level_path := ""
+ @export var menus: MenuRoot
+ 
+-var _players: Array[Dictionary] = []  # local test lobby only
+ var _level_index := 0
+ 
+ ## Balance Scale and Glass Room have full online rules; The Exit Room is a race through the same building.
+@@ -32,6 +31,10 @@ func _ready() -> void:
+ 	SteamLobby.lobby_failed.connect(_on_lobby_failed)
+ 	SteamLobby.lobby_left.connect(menus.show_lobby_connect)
+ 	SteamLobby.match_starting.connect(_on_match_starting)
++	LocalLobby.lobby_changed.connect(_on_lobby_changed)
++	LocalLobby.lobby_failed.connect(_on_lobby_failed)
++	LocalLobby.lobby_left.connect(menus.show_lobby_connect)
++	LocalLobby.match_starting.connect(_on_match_starting)
+ 	SteamSession.session_failed.connect(_on_lobby_failed)
+ 
+ 
+@@ -50,28 +53,29 @@ func _on_host(player_name: String) -> void:
+ 		menus.set_lobby_status("CREATING STEAM LOBBY...")
+ 		SteamLobby.host()
+ 		return
+-	_players = [{"id": 1, "name": player_name, "ready": false, "host": true, "ping": -1}]
+-	_show_local_room()
+-	menus.set_lobby_status("LOCAL TEST LOBBY — STEAM IS NOT REQUIRED")
++	# No Steam: host a LAN / same-PC test lobby (also fine for playing alone).
++	LocalLobby.host(player_name)
+ 
+ 
+-func _on_join(_player_name: String, lobby_id: String) -> void:
+-	if not _use_steam():
+-		menus.set_lobby_status("STEAM EXTENSION NOT FOUND, CANNOT JOIN", true)
++func _on_join(player_name: String, lobby_id: String) -> void:
++	if _use_steam():
++		if not lobby_id.is_valid_int():
++			menus.set_lobby_status("ENTER A STEAM LOBBY ID", true)
++			return
++		menus.set_lobby_busy(true)
++		menus.set_lobby_status("JOINING STEAM LOBBY...")
++		SteamLobby.join(lobby_id.to_int())
+ 		return
+ 	menus.set_lobby_busy(true)
+-	menus.set_lobby_status("JOINING STEAM LOBBY...")
+-	SteamLobby.join(lobby_id.to_int())
++	menus.set_lobby_status("CONNECTING...")
++	LocalLobby.join(player_name, lobby_id)   # empty = this PC
+ 
+ 
+ func _on_ready_toggled(is_ready: bool) -> void:
+ 	if _use_steam():
+ 		SteamLobby.set_ready(is_ready)
+-		return
+-	if _players.is_empty():
+-		return
+-	_players[0]["ready"] = is_ready
+-	_show_local_room()
++	else:
++		LocalLobby.set_ready(is_ready)
+ 
+ 
+ func _on_start() -> void:
+@@ -81,14 +85,12 @@ func _on_start() -> void:
+ 		# the level through the lobby.
+ 		if SteamSession.host_match():
+ 			SteamLobby.start_match(_selected_level())
+-		return
+-	if _players.is_empty() or not _players[0].get("ready", false):
+-		return
+-	_load_level(_selected_level())
++	else:
++		LocalLobby.start_match(_selected_level())
+ 
+ 
+ func _on_match_starting(path: String) -> void:
+-	if SteamLobby.is_host():
++	if LocalLobby.active or SteamLobby.is_host():
+ 		_load_level(path)
+ 		return
+ 	menus.show_loading("CONNECTING TO HOST")
+@@ -101,14 +103,15 @@ func _on_match_starting(path: String) -> void:
+ func _on_leave_lobby() -> void:
+ 	if _use_steam():
+ 		SteamLobby.leave()
+-		return
+-	_players.clear()
+-	menus.show_lobby_connect()
++	else:
++		LocalLobby.leave()
++		menus.show_lobby_connect()
+ 
+ 
+ func _on_lobby_changed(players: Array, lobby_id: String, is_host: bool) -> void:
+ 	menus.set_lobby_busy(false)
+-	menus.show_lobby_room(players, SteamManager.steam_id, is_host, lobby_id)
++	var my_id := multiplayer.get_unique_id() if LocalLobby.active else SteamManager.steam_id
++	menus.show_lobby_room(players, my_id, is_host, lobby_id)
+ 
+ 
+ func _on_lobby_failed(reason: String) -> void:
+@@ -116,10 +119,6 @@ func _on_lobby_failed(reason: String) -> void:
+ 	menus.set_lobby_status(reason, true)
+ 
+ 
+-func _show_local_room() -> void:
+-	menus.show_lobby_room(_players, 1, true, "LOCAL TEST")
+-
+-
+ func _load_level(path: String) -> void:
+ 	if path == "":
+ 		push_error("StartScene: set Level Path in the Inspector.")
+-- 
+2.43.0
+

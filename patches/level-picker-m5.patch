@@ -1,0 +1,131 @@
+From 616ca13fa414c2cbe288c0a3e27fb60b315c1c9c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 09:40:29 +0000
+Subject: [PATCH] Lobby level picker (Balance Scale, Glass Room, Exit Room)
+
+---
+ ui/menus/lobby_menu.gd  | 18 ++++++++++++++++++
+ ui/menus/start_scene.gd | 20 ++++++++++++++++++--
+ 2 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/ui/menus/lobby_menu.gd b/ui/menus/lobby_menu.gd
+index 16f2f1b..2dfdc15 100644
+--- a/ui/menus/lobby_menu.gd
++++ b/ui/menus/lobby_menu.gd
+@@ -9,6 +9,7 @@ signal ready_toggled(ready: bool)
+ signal start_requested
+ signal leave_requested
+ signal back_requested
++signal level_chosen(index: int)
+ 
+ @export var row_scene: PackedScene
+ @export var min_players_to_start := 2
+@@ -27,8 +28,10 @@ signal back_requested
+ @onready var hint_label: Label = %HintLabel
+ @onready var back_button: Button = %BackButton
+ 
++var level_option: OptionButton  # host only; built in code so the scene file is untouched
+ var _in_room := false
+ var _local_ready := false
++var _level_choices := 0
+ 
+ 
+ func _ready() -> void:
+@@ -37,6 +40,11 @@ func _ready() -> void:
+ 	ready_button.toggled.connect(_on_ready_toggled)
+ 	start_button.pressed.connect(start_requested.emit)
+ 	back_button.pressed.connect(_on_back)
++	level_option = OptionButton.new()
++	level_option.visible = false
++	level_option.item_selected.connect(func(i: int) -> void: level_chosen.emit(i))
++	room_panel.add_child(level_option)
++	room_panel.move_child(level_option, hint_label.get_index())
+ 	visibility_changed.connect(func() -> void:
+ 		if visible and not _in_room:
+ 			name_edit.text = GameSettings.get_value("player", "name"))
+@@ -48,6 +56,15 @@ func _input(event: InputEvent) -> void:
+ 		get_viewport().set_input_as_handled()
+ 
+ 
++## Fills the host's level picker. Pass an empty array to hide it.
++func set_level_choices(names: Array, selected: int) -> void:
++	level_option.clear()
++	for n in names:
++		level_option.add_item(str(n))
++	level_option.selected = clampi(selected, 0, maxi(names.size() - 1, 0))
++	_level_choices = names.size()
++
++
+ func show_connect(status := "") -> void:
+ 	_in_room = false
+ 	connect_panel.visible = true
+@@ -79,6 +96,7 @@ func show_room(players: Array, local_id: int, is_host: bool, lobby_id := "") ->
+ 	room_info_label.text = "STEAM LOBBY  /  %s  /  %d PLAYER%s" % [lobby_id if lobby_id != "" else "CONNECTING", players.size(), "" if players.size() == 1 else "S"]
+ 
+ 	start_button.visible = is_host
++	level_option.visible = is_host and _level_choices > 1
+ 	var can_start := players.size() >= min_players_to_start and all_ready
+ 	start_button.disabled = not can_start
+ 	if is_host:
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index 075200c..06dbee9 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -3,10 +3,19 @@ extends Node
+ ## Uses a real Steam lobby when the Steam extension is ready; otherwise falls back
+ ## to a one-player local test lobby so the menu still works without Steam.
+ 
++## Fallback level (used for "The Exit Room" in the picker).
+ @export_file("*.tscn") var level_path := ""
+ @export var menus: MenuRoot
+ 
+ var _players: Array[Dictionary] = []  # local test lobby only
++var _level_index := 0
++
++## Only Balance Scale has its rules networked so far; the others are movement-only previews.
++const LEVELS := [
++	{"name": "BALANCE SCALE", "path": "res://Levels/Balance Scale/auction_chamber.tscn"},
++	{"name": "GLASS ROOM (PREVIEW)", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
++	{"name": "THE EXIT ROOM (PREVIEW)", "path": ""},  # uses level_path
++]
+ 
+ 
+ func _ready() -> void:
+@@ -16,6 +25,8 @@ func _ready() -> void:
+ 	menus.start_requested.connect(_on_start)
+ 	menus.leave_lobby_requested.connect(_on_leave_lobby)
+ 	menus.quit_requested.connect(func() -> void: get_tree().quit())
++	menus.lobby_menu.set_level_choices(LEVELS.map(func(l: Dictionary) -> String: return l["name"]), _level_index)
++	menus.lobby_menu.level_chosen.connect(func(i: int) -> void: _level_index = i)
+ 
+ 	SteamLobby.lobby_changed.connect(_on_lobby_changed)
+ 	SteamLobby.lobby_failed.connect(_on_lobby_failed)
+@@ -24,6 +35,11 @@ func _ready() -> void:
+ 	SteamSession.session_failed.connect(_on_lobby_failed)
+ 
+ 
++func _selected_level() -> String:
++	var path: String = LEVELS[_level_index]["path"]
++	return path if path != "" else level_path
++
++
+ func _use_steam() -> bool:
+ 	return SteamManager.available
+ 
+@@ -64,11 +80,11 @@ func _on_start() -> void:
+ 		# connection FIRST so clients have something to connect to, then announces
+ 		# the level through the lobby.
+ 		if SteamSession.host_match():
+-			SteamLobby.start_match(level_path)
++			SteamLobby.start_match(_selected_level())
+ 		return
+ 	if _players.is_empty() or not _players[0].get("ready", false):
+ 		return
+-	_load_level(level_path)
++	_load_level(_selected_level())
+ 
+ 
+ func _on_match_starting(path: String) -> void:
+-- 
+2.43.0
+

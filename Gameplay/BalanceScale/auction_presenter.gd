@@ -376,7 +376,7 @@ func _on_player_eliminated(id: int, reason: String) -> void:
 func _on_game_finished(winner_id: int) -> void:
 	if Campaign.active and auction != null and auction.game != null:
 		var mine := int(auction.game.points.get(human_id, 0))
-		Campaign.report_done(maxi(mine, 0), bool(auction.game.eliminated.get(human_id, false)))
+		Campaign.report_done(maxi(mine, 0), bool(auction.game.eliminated.get(human_id, false)), winner_id == human_id)
 	_bid_panel.close()
 	_sfx.play("gameover" if winner_id != human_id else "win")
 	seating.end_game()

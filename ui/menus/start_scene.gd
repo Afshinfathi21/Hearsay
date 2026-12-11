@@ -12,7 +12,7 @@ var _level_index := 0
 ## Balance Scale and Glass Room have full online rules; The Exit Room is a race through the same building.
 const LEVELS := [
 	{"name": "BALANCE SCALE", "path": "res://Levels/Balance Scale/auction_chamber.tscn"},
-	{"name": "GLASS ROOM", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
+	{"name": "GLASS ROOM (2+ PLAYERS)", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
 	{"name": "THE EXIT ROOM", "path": "res://Levels/The Exit Room/BaseLevel.tscn"},
 ]
 
@@ -41,6 +41,15 @@ func _ready() -> void:
 func _selected_level() -> String:
 	var path: String = LEVELS[_level_index]["path"]
 	return path if path != "" else level_path
+
+
+## Decides the level order and returns the level to start with (the Glass Room needs 2+ players).
+func _first_level(player_count: int) -> String:
+	var wanted := _selected_level()
+	var first := Campaign.host_begin(wanted, player_count)
+	if first != wanted:
+		menus.set_lobby_status("THE GLASS ROOM NEEDS 2+ PLAYERS. STARTING WITH THE BALANCE SCALE.")
+	return first
 
 
 func _use_steam() -> bool:
@@ -84,23 +93,24 @@ func _on_start() -> void:
 		# connection FIRST so clients have something to connect to, then announces
 		# the level through the lobby.
 		if SteamSession.host_match():
-			Campaign.host_begin(_selected_level())
-			SteamLobby.start_match(_selected_level())
+			SteamLobby.start_match(_first_level(SteamLobby.get_players().size()))
 	else:
-		Campaign.host_begin(_selected_level())
-		LocalLobby.start_match(_selected_level())
+		LocalLobby.start_match(_first_level(LocalLobby.player_count()))
 
 
 func _on_match_starting(path: String) -> void:
 	Campaign.join()
-	await Campaign.show_rules()   # the overall rules, before anybody starts
+	# One screen for the rules AND the loading: it stays up while the level loads, then asks for a click.
+	Campaign.open_intro(path, true)
 	if LocalLobby.active or SteamLobby.is_host():
-		_load_level(path)
+		Campaign.load_level(path)
 		return
-	menus.show_loading("CONNECTING TO HOST")
+	Campaign.set_intro_status("CONNECTING TO THE HOST...")
 	if await SteamSession.join_match(SteamLobby.get_owner_id()):
-		_load_level(path)
+		Campaign.set_intro_status("LOADING...")
+		Campaign.load_level(path)
 	else:
+		Campaign.close_intro()
 		menus.show_lobby_connect()
 
 

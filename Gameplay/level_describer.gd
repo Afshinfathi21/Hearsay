@@ -17,6 +17,20 @@ const COLOR_YOU := Color(0.2, 1.0, 0.35)
 
 
 func build(level: Node3D, title: String, body: String, layout := "text") -> void:
+	if layout == "map":
+		# The footprint comes straight from the generator's room list: no raycasts, so EVERY room is
+		# on the plan, wherever the player is looking. Wait until the building exists.
+		var waited := 0.0
+		var generator := _find_generator(level)
+		while generator == null and waited < 20.0:
+			await get_tree().create_timer(0.25).timeout
+			waited += 0.25
+			if not is_instance_valid(level):
+				return
+			generator = _find_generator(level)
+		if generator != null:
+			_make_building_map(generator, title, body)
+		return
 	# let the physics server register the level's colliders first
 	for i in 3:
 		await get_tree().physics_frame
@@ -27,11 +41,6 @@ func build(level: Node3D, title: String, body: String, layout := "text") -> void
 	var space := level.get_world_3d().direct_space_state
 	var exclude := _body_rids()
 
-	if layout == "map":
-		var generator := _find_generator(level)
-		if generator != null:
-			_make_building_map(generator, title, body)
-			return
 	var placement := _pick_wall(space, cam, exclude)
 	var plan := _draw_plan(space, level, player.global_position, exclude)
 	_make_board(placement, plan, title, body)

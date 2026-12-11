@@ -1,0 +1,549 @@
+From e4bd720f7df9f2f37c522964c5ea979cfae3960a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 09:32:11 +0000
+Subject: [PATCH 1/2] Balance Scale online: host-run match, client mirror,
+ auto-seating
+
+---
+ Gameplay/BalanceScale/auction_mirror.gd     |  94 +++++++++++++++
+ Gameplay/BalanceScale/auction_net.gd        | 102 ++++++++++++++++
+ Gameplay/BalanceScale/auction_presenter.gd  | 126 ++++++++++++++++++--
+ Gameplay/BalanceScale/seating_controller.gd |  14 +++
+ networking/net_players.gd                   |  33 +++--
+ 5 files changed, 347 insertions(+), 22 deletions(-)
+ create mode 100644 Gameplay/BalanceScale/auction_mirror.gd
+ create mode 100644 Gameplay/BalanceScale/auction_net.gd
+
+diff --git a/Gameplay/BalanceScale/auction_mirror.gd b/Gameplay/BalanceScale/auction_mirror.gd
+new file mode 100644
+index 0000000..c9b7152
+--- /dev/null
++++ b/Gameplay/BalanceScale/auction_mirror.gd
+@@ -0,0 +1,94 @@
++class_name AuctionMirror
++extends AuctionMatch
++## A CLIENT's read-only copy of the host's AuctionMatch.
++## It has the same signals and getters as AuctionMatch, so AuctionPresenter works with it
++## unchanged. It never runs rules, bots or timers: it only shows what the host tells it
++## (through AuctionNet) and counts the clock down between updates.
++## Bids are never stored here; submit_bid() just asks the host.
++
++var local_id := 0
++var net: Node  ## AuctionNet, set by the presenter
++
++var _public: Dictionary = {}
++var _private: Dictionary = {}
++
++
++func setup_mirror(player_list: Array[Dictionary], cfg: BalanceScaleConfig, my_id: int) -> void:
++	config = cfg
++	local_id = my_id
++	players = player_list.duplicate()
++	game = BalanceScaleGame.new()
++	game.config = cfg
++	game.round_number = 0
++	for p in players:
++		var id: int = p["id"]
++		game.points[id] = cfg.start_points
++		game.acid[id] = 0
++		game.eliminated[id] = false
++	state = S.SEATING
++
++
++func _process(delta: float) -> void:
++	time_left = maxf(0.0, time_left - delta)  # display only; the host decides everything
++
++
++func advance(_delta: float) -> void:
++	pass
++
++
++func submit_bid(player_id: int, amount: Variant) -> bool:
++	if player_id != local_id or not is_bidding() or typeof(amount) != TYPE_INT:
++		return false
++	var mine := private_view(local_id)
++	if mine.is_empty() or bool(mine.get("bid_locked", false)) or bool(mine.get("eliminated", false)):
++		return false
++	if int(amount) < 0 or int(amount) > int(mine["points"]):
++		return false
++	net.call("send_bid", int(amount))
++	return true
++
++
++func public_view() -> Dictionary:
++	return _public
++
++
++func private_view(player_id: int) -> Dictionary:
++	return _private if player_id == local_id else {}
++
++
++func apply_event(kind: String, payload: Dictionary, view: Dictionary, priv: Dictionary) -> void:
++	_apply_views(view, priv)
++	match kind:
++		"state":
++			state_changed.emit(state, int(view["round"]))
++		"bid_locked":
++			bid_locked.emit(int(payload["id"]), bool(payload["auto"]))
++		"revealed":
++			last_result = payload
++			round_revealed.emit(payload)
++		"winner":
++			last_result = payload
++			winner_announced.emit(payload)
++		"acid":
++			last_result = payload
++			acid_applied.emit(payload)
++		"eliminated":
++			player_eliminated.emit(int(payload["id"]), str(payload["reason"]))
++		"finished":
++			game_finished.emit(int(payload["winner"]))
++
++
++func _apply_views(view: Dictionary, priv: Dictionary) -> void:
++	_public = view
++	_private = priv
++	state = int(view["state"])
++	time_left = float(view["time_left"])
++	time_total = float(view["time_total"])
++	game.round_number = int(view["round"])
++	for p: Dictionary in view["players"]:
++		var id: int = p["id"]
++		game.acid[id] = int(p["acid"])
++		game.eliminated[id] = not bool(p["alive"])
++	if not priv.is_empty():
++		game.points[local_id] = int(priv["points"])
++		game.eliminated[local_id] = bool(priv["eliminated"])
+diff --git a/Gameplay/BalanceScale/auction_net.gd b/Gameplay/BalanceScale/auction_net.gd
+new file mode 100644
+index 0000000..bfbc535
+--- /dev/null
++++ b/Gameplay/BalanceScale/auction_net.gd
+@@ -0,0 +1,102 @@
++class_name AuctionNet
++extends Node
++## Carries the Balance Scale match between the host and everybody else.
++## It must be a child of the presenter named exactly "AuctionNet" on every machine
++## (RPCs find their target by node path).
++##
++## HOST:   owns the real AuctionMatch. Sends every event plus the public view, and each
++##         human their OWN private view. Receives bids.
++## CLIENT: owns an AuctionMirror. Receives events and forwards its bid to the host.
++##
++## Points and bids never leave the host except to their owner (points) or at the reveal.
++
++signal everyone_ready          ## host only: every connected client created its AuctionNet
++signal setup_received(player_list: Array)  ## client only: the host started the match
++
++const SYNC_INTERVAL := 0.5
++
++var match_node: AuctionMatch   ## the real match (host) or the mirror (client)
++var _ready_peers: Dictionary = {}
++var _sync_timer := 0.0
++
++
++func _ready() -> void:
++	name = "AuctionNet"
++	if multiplayer.is_server():
++		multiplayer.peer_disconnected.connect(_on_peer_gone)
++	else:
++		_client_ready.rpc_id(1)
++
++
++# ------------------------------------------------------------------ host side
++
++@rpc("any_peer", "reliable")
++func _client_ready() -> void:
++	if not multiplayer.is_server():
++		return
++	_ready_peers[multiplayer.get_remote_sender_id()] = true
++	check_everyone_ready()
++
++
++func check_everyone_ready() -> void:
++	for id in multiplayer.get_peers():
++		if not _ready_peers.has(id):
++			return
++	everyone_ready.emit()
++
++
++## Host: start mirroring. Sends the player list to the clients and hooks the match signals.
++func start_host(real_match: AuctionMatch, player_list: Array[Dictionary]) -> void:
++	match_node = real_match
++	for id in multiplayer.get_peers():
++		_c_setup.rpc_id(id, player_list)
++	real_match.state_changed.connect(func(_s: int, _r: int) -> void: _broadcast("state", {}))
++	real_match.bid_locked.connect(func(id: int, auto: bool) -> void: _broadcast("bid_locked", {"id": id, "auto": auto}))
++	real_match.round_revealed.connect(func(res: Dictionary) -> void: _broadcast("revealed", res))
++	real_match.winner_announced.connect(func(res: Dictionary) -> void: _broadcast("winner", res))
++	real_match.acid_applied.connect(func(res: Dictionary) -> void: _broadcast("acid", res))
++	real_match.player_eliminated.connect(func(id: int, reason: String) -> void: _broadcast("eliminated", {"id": id, "reason": reason}))
++	real_match.game_finished.connect(func(w: int) -> void: _broadcast("finished", {"winner": w}))
++
++
++func _process(delta: float) -> void:
++	if not multiplayer.is_server() or match_node == null or match_node.game == null:
++		return
++	_sync_timer += delta
++	if _sync_timer >= SYNC_INTERVAL:
++		_sync_timer = 0.0
++		_broadcast("sync", {})
++
++
++func _broadcast(kind: String, payload: Dictionary) -> void:
++	var view := match_node.public_view()
++	for id in multiplayer.get_peers():
++		_c_event.rpc_id(id, kind, payload, view, match_node.private_view(id))
++
++
++@rpc("any_peer", "reliable")
++func _h_bid(amount: int) -> void:
++	if multiplayer.is_server() and match_node != null:
++		match_node.submit_bid(multiplayer.get_remote_sender_id(), amount)
++
++
++func _on_peer_gone(id: int) -> void:
++	if match_node != null and match_node.game != null:
++		match_node.player_disconnected(id)
++
++
++# ------------------------------------------------------------------ client side
++
++func send_bid(amount: int) -> void:
++	_h_bid.rpc_id(1, amount)
++
++
++@rpc("authority", "reliable")
++func _c_setup(player_list: Array) -> void:
++	setup_received.emit(player_list)
++
++
++@rpc("authority", "reliable")
++func _c_event(kind: String, payload: Dictionary, view: Dictionary, priv: Dictionary) -> void:
++	if match_node is AuctionMirror:
++		(match_node as AuctionMirror).apply_event(kind, payload, view, priv)
+diff --git a/Gameplay/BalanceScale/auction_presenter.gd b/Gameplay/BalanceScale/auction_presenter.gd
+index f9d3b67..17d0e22 100644
+--- a/Gameplay/BalanceScale/auction_presenter.gd
++++ b/Gameplay/BalanceScale/auction_presenter.gd
+@@ -56,6 +56,9 @@ func _ready() -> void:
+ 		hud.inventory_bar.hide()   # item slots are not used in this level
+ 
+ 	seating.all_seated.connect(_on_all_seated)
++	if NetPlayers.is_online():
++		seating.expected_players = maxi(NetPlayers.slots.size(), 2)
++		NetPlayers.players_ready.connect(_on_net_players_ready, CONNECT_ONE_SHOT)
+ 	if hud != null:
+ 		hud.modal_opened.connect(func() -> void: _bid_panel.input_enabled = false)
+ 		hud.modal_closed.connect(func() -> void: _bid_panel.input_enabled = true)
+@@ -78,6 +81,8 @@ func _process(delta: float) -> void:
+ # ------------------------------------------------------------------ start
+ 
+ func _on_all_seated() -> void:
++	if NetPlayers.is_online():
++		return   # online games are started by _start_online_match instead
+ 	var humans := seating.get_players()
+ 	if humans.is_empty():
+ 		return
+@@ -86,21 +91,43 @@ func _on_all_seated() -> void:
+ 	var human_seat_idx := seating.seats.find(human.seat)
+ 
+ 	var list: Array[Dictionary] = [{"id": human_id, "name": "YOU", "is_bot": false, "seat": human_seat_idx, "personality": ""}]
++	_add_bots(list)
++	_prepare_table(list)
++
++	var match_node := AuctionMatch.new()
++	_attach_auction(match_node)
++	if not match_node.setup(list, config):
++		push_error("AuctionPresenter: could not start the match.")
++		return
++	_reset_pots()
++	_refresh_all()
++	match_node.start_rounds()
++
++
++## Fills the chairs nobody sits in with bots (up to bot_count).
++func _add_bots(list: Array[Dictionary]) -> void:
++	var taken: Array[int] = []
++	for p in list:
++		taken.append(int(p["seat"]))
+ 	var free: Array[int] = []
+ 	for i in seating.seats.size():
+-		if i != human_seat_idx:
++		if not taken.has(i):
+ 			free.append(i)
+ 	var bots := mini(bot_count, free.size())
+ 	for b in bots:
+-		var bot_id := human_id + 1 + b
+-		list.append({"id": bot_id, "name": BOT_NAMES[b], "is_bot": true, "seat": free[b],
++		list.append({"id": BOT_ID_BASE + b, "name": BOT_NAMES[b], "is_bot": true, "seat": free[b],
+ 			"personality": BotBidder.PERSONALITIES[b % BotBidder.PERSONALITIES.size()]})
+-		var avatar := BotAvatar.new()
+-		add_child(avatar)
+-		avatar.sit_on(seating.seats[free[b]], BOT_NAMES[b])
+-		seating.seats[free[b]].take(avatar)
+-		_avatars[bot_id] = avatar
++
++
++## Bot characters, seat bookkeeping and switching off unused pots. Same on every machine.
++func _prepare_table(list: Array[Dictionary]) -> void:
+ 	for p in list:
++		if bool(p["is_bot"]):
++			var avatar := BotAvatar.new()
++			add_child(avatar)
++			avatar.sit_on(seating.seats[p["seat"]], p["name"])
++			seating.seats[p["seat"]].take(avatar)
++			_avatars[p["id"]] = avatar
+ 		_seat_of_player[p["id"]] = p["seat"]
+ 
+ 	# Chairs and pots nobody uses are switched off.
+@@ -114,7 +141,9 @@ func _on_all_seated() -> void:
+ 			if _glows[i]: _glows[i].visible = false
+ 			if i in _table_screens: (_table_screens[i] as ScreenDisplay).show_text("", "", "", Color.DIM_GRAY)
+ 
+-	auction = AuctionMatch.new()
++
++func _attach_auction(match_node: AuctionMatch) -> void:
++	auction = match_node
+ 	add_child(auction)
+ 	auction.state_changed.connect(_on_state_changed)
+ 	auction.bid_locked.connect(_on_bid_locked)
+@@ -123,15 +152,86 @@ func _on_all_seated() -> void:
+ 	auction.acid_applied.connect(_on_acid_applied)
+ 	auction.player_eliminated.connect(_on_player_eliminated)
+ 	auction.game_finished.connect(_on_game_finished)
+-	if not auction.setup(list, config):
+-		push_error("AuctionPresenter: could not start the match.")
+-		return
++
++
++func _reset_pots() -> void:
+ 	for i in _pots.size():
+ 		if _pots[i] and _pots[i].visible:
+ 			_pots[i].reset()
+ 			_pots[i].set_danger(0)
++
++
++# ------------------------------------------------------------------ online
++
++const BOT_ID_BASE := 10
++
++var _net: AuctionNet
++
++
++## Everyone is in the level and placed (NetPlayers). Seat each person at the chair next to
++## their spawn point, then the host starts the match once every client is ready.
++func _on_net_players_ready() -> void:
++	human_id = multiplayer.get_unique_id()
++	var seat_of_peer: Dictionary = {}
++	for id: int in NetPlayers.slots:
++		seat_of_peer[id] = _seat_for_slot(int(NetPlayers.slots[id]))
++		if id == human_id:
++			seating.sit_player_at(NetPlayers.local_player(), seat_of_peer[id])
++		elif NetPlayers.remotes.has(id):
++			seating.occupy_seat(NetPlayers.remotes[id], seat_of_peer[id])
++
++	_net = AuctionNet.new()
++	add_child(_net)
++	if multiplayer.is_server():
++		_net.everyone_ready.connect(_start_online_match.bind(seat_of_peer), CONNECT_ONE_SHOT)
++		_net.check_everyone_ready()
++	else:
++		_net.setup_received.connect(_on_net_setup, CONNECT_ONE_SHOT)
++
++
++## Spawn marker "Spawn_East" -> chair "Seat_E".
++func _seat_for_slot(slot: int) -> int:
++	if slot < NetPlayers.spawn_names.size():
++		var letter := String(NetPlayers.spawn_names[slot]).trim_prefix("Spawn_").left(1)
++		for i in seating.seats.size():
++			if seating.seats[i].name == "Seat_" + letter:
++				return i
++	return slot % maxi(seating.seats.size(), 1)
++
++
++func _start_online_match(seat_of_peer: Dictionary) -> void:
++	var ids: Array = seat_of_peer.keys()
++	ids.sort()
++	var list: Array[Dictionary] = []
++	for id: int in ids:
++		list.append({"id": id, "name": str(NetPlayers.names.get(id, "PLAYER")).to_upper(),
++			"is_bot": false, "seat": seat_of_peer[id], "personality": ""})
++	_add_bots(list)
++	_prepare_table(list)
++
++	var match_node := AuctionMatch.new()
++	_attach_auction(match_node)
++	if not match_node.setup(list, config):
++		push_error("AuctionPresenter: could not start the online match.")
++		return
++	_net.start_host(match_node, list)
++	_reset_pots()
++	_refresh_all()
++	match_node.start_rounds()
++
++
++func _on_net_setup(player_list: Array) -> void:
++	var list: Array[Dictionary] = []
++	for p in player_list:
++		list.append(p)
++	_prepare_table(list)
++	var mirror := AuctionMirror.new()
++	mirror.net = _net
++	mirror.setup_mirror(list, config, human_id)
++	_attach_auction(mirror)
++	_net.match_node = mirror
++	_reset_pots()
+ 	_refresh_all()
+-	auction.start_rounds()
+ 
+ 
+ # ------------------------------------------------------------------ match events
+diff --git a/Gameplay/BalanceScale/seating_controller.gd b/Gameplay/BalanceScale/seating_controller.gd
+index ef5d592..b5d0851 100644
+--- a/Gameplay/BalanceScale/seating_controller.gd
++++ b/Gameplay/BalanceScale/seating_controller.gd
+@@ -104,6 +104,18 @@ func _process(delta: float) -> void:
+ 		_sit(player, seat)
+ 
+ 
++## Online games seat everybody automatically (chair `index` in `seats`).
++func sit_player_at(player: Node3D, index: int) -> void:
++	if index >= 0 and index < seats.size():
++		_sit(player, seats[index])
++
++
++## Marks a chair as taken by someone else's (remote) player.
++func occupy_seat(player: Node3D, index: int) -> void:
++	if index >= 0 and index < seats.size():
++		seats[index].take(player)
++
++
+ func _local_player() -> Node3D:
+ 	var players := get_players()
+ 	return players[0] if players.size() > 0 else null
+@@ -186,6 +198,8 @@ func _on_modal_closed() -> void:
+ 
+ 
+ func _on_leave_match() -> void:
++	if NetPlayers.is_online():
++		SteamSession.close()
+ 	get_tree().change_scene_to_file("res://ui/menus/start_scene.tscn")
+ 
+ 
+diff --git a/networking/net_players.gd b/networking/net_players.gd
+index 4ca9a5c..1ee2a25 100644
+--- a/networking/net_players.gd
++++ b/networking/net_players.gd
+@@ -19,9 +19,13 @@ const SMOOTHING := 18.0
+ signal players_ready  ## everyone is placed; level game logic can start now
+ 
+ var remotes: Dictionary = {}  # peer_id -> Player (remote copy)
++var names: Dictionary = {}    # peer_id -> display name (Steam name)
++var slots: Dictionary = {}    # peer_id -> index in the spawn list (same on every machine)
++var spawn_names: Array = []   # names of the spawn markers, e.g. "Spawn_East" (empty if none)
+ 
+ var _level: Node
+-var _loaded: Dictionary = {}  # host only: peer_id -> true
++var _loaded: Dictionary = {}  # host only: peer_id -> display name
++var _spawn_names: Array = []
+ var _begun := false
+ var _send_timer := 0.0
+ var _targets: Dictionary = {}  # peer_id -> {pos, yaw}
+@@ -68,24 +72,28 @@ func _reset() -> void:
+ 	remotes.clear()
+ 	_targets.clear()
+ 	_loaded.clear()
++	names.clear()
++	slots.clear()
++	spawn_names.clear()
+ 	_begun = false
+ 
+ 
+ func _report_loaded() -> void:
++	var my_name := SteamManager.persona_name if SteamManager.persona_name != "" else "Player"
+ 	if multiplayer.is_server():
+-		_mark_loaded(1)
++		_mark_loaded(1, my_name)
+ 	else:
+-		_client_loaded.rpc_id(1)
++		_client_loaded.rpc_id(1, my_name)
+ 
+ 
+ @rpc("any_peer", "reliable")
+-func _client_loaded() -> void:
++func _client_loaded(display_name: String) -> void:
+ 	if multiplayer.is_server():
+-		_mark_loaded(multiplayer.get_remote_sender_id())
++		_mark_loaded(multiplayer.get_remote_sender_id(), display_name)
+ 
+ 
+-func _mark_loaded(peer_id: int) -> void:
+-	_loaded[peer_id] = true
++func _mark_loaded(peer_id: int, display_name: String) -> void:
++	_loaded[peer_id] = display_name
+ 	var everyone: Array[int] = [1]
+ 	everyone.append_array(multiplayer.get_peers())
+ 	for id in everyone:
+@@ -97,13 +105,18 @@ func _mark_loaded(peer_id: int) -> void:
+ 	everyone.sort()
+ 	var spawns := _spawn_points()
+ 	var assignments: Dictionary = {}
++	var slot_map: Dictionary = {}
+ 	for i in everyone.size():
+ 		assignments[everyone[i]] = spawns[i % spawns.size()]
+-	_begin.rpc(assignments)
++		slot_map[everyone[i]] = i % spawns.size()
++	_begin.rpc(assignments, _loaded, slot_map, _spawn_names)
+ 
+ 
+ @rpc("authority", "call_local", "reliable")
+-func _begin(assignments: Dictionary) -> void:
++func _begin(assignments: Dictionary, display_names: Dictionary, slot_map: Dictionary, marker_names: Array) -> void:
++	names = display_names
++	slots = slot_map
++	spawn_names = marker_names
+ 	var me := multiplayer.get_unique_id()
+ 	for id: int in assignments:
+ 		var t: Transform3D = assignments[id]
+@@ -180,10 +193,12 @@ func _apply_remote_states(delta: float) -> void:
+ ## then a row next to the existing player (Exit Room).
+ func _spawn_points() -> Array[Transform3D]:
+ 	var points: Array[Transform3D] = []
++	_spawn_names = []
+ 	var markers := _level.find_children("Spawn_*", "Marker3D", true, false)
+ 	markers.sort_custom(func(a: Node, b: Node) -> bool: return a.name < b.name)
+ 	for m in markers:
+ 		points.append((m as Marker3D).global_transform)
++		_spawn_names.append(String(m.name))
+ 
+ 	if points.is_empty():
+ 		for n in _level.find_children("*", "Node3D", true, false):
+-- 
+2.43.0
+
+
+From b1313de962046880c529efc2b7c3891e61561c8d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 09:32:22 +0000
+Subject: [PATCH 2/2] Name AuctionNet before adding it
+
+---
+ Gameplay/BalanceScale/auction_presenter.gd | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Gameplay/BalanceScale/auction_presenter.gd b/Gameplay/BalanceScale/auction_presenter.gd
+index 17d0e22..772d98a 100644
+--- a/Gameplay/BalanceScale/auction_presenter.gd
++++ b/Gameplay/BalanceScale/auction_presenter.gd
+@@ -181,6 +181,7 @@ func _on_net_players_ready() -> void:
+ 			seating.occupy_seat(NetPlayers.remotes[id], seat_of_peer[id])
+ 
+ 	_net = AuctionNet.new()
++	_net.name = "AuctionNet"   # RPCs find the node by this path on every machine
+ 	add_child(_net)
+ 	if multiplayer.is_server():
+ 		_net.everyone_ready.connect(_start_online_match.bind(seat_of_peer), CONNECT_ONE_SHOT)
+-- 
+2.43.0
+

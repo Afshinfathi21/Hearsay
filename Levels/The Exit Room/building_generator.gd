@@ -67,7 +67,9 @@ const PROPS := {
 @export var exit_locked := false
 ## The economy the generator guarantees a route for. Keep these equal to the match settings (SoloMatch warns if not).
 @export var point_budget := 10               # points a player starts with
-@export var door_cost := 1                   # points every ordinary door costs
+@export var door_cost := 1                   # fallback price when door_cost_min/max are not used
+@export var door_cost_min := 0               # 0 = every door costs door_cost; otherwise each door gets its own price
+@export var door_cost_max := 0               # between door_cost_min and door_cost_max (same on every machine)
 @export var point_scale := 1                 # multiplies every lose-points room (so a 100-point budget still bites)
 @export var min_route_margin := 2            # points that must still be left after the cheapest route to the exit
 @export_range(0.0, 1.0) var minigame_fraction := 0.12   # share of rooms with an OPTIONAL mini-game (reward item for a win)
@@ -96,6 +98,7 @@ class RoomData extends RefCounted:
 
 
 class DoorRecord extends RefCounted:
+	var cost := 0                            # points this door costs (set when the door is created)
 	var room_a := Vector2i.ZERO              # the room the door faces into (its owner)
 	var room_b := Vector2i(-1, -1)           # the other room, or (-1, -1) for the outside
 	var door: Node3D                         # StandardDoor
@@ -337,7 +340,7 @@ func _hole_ok(m: Vector2i, ex: Vector2i) -> bool:
 ## far from the exit, never farther than the point budget allows.
 func _choose_start() -> void:
 	var dist := _distances_from(exit_room)
-	var max_doors := (point_budget - min_route_margin) / maxi(door_cost, 1)
+	var max_doors := (point_budget - min_route_margin) / maxi(_priciest_door(), 1)
 	var list: Array = []
 	for rd in room_list:
 		if rd.coord != exit_room:
@@ -413,6 +416,21 @@ func _roll_effect(rd: RoomData) -> void:
 	_scaled_amount(rd)
 
 
+## The price of the door between two neighbouring rooms. Derived from the seed and the two room
+## coordinates (no random numbers are drawn), so every machine gets the same price for the same door.
+func door_cost_for(a: Vector2i, b: Vector2i) -> int:
+	if door_cost_max <= door_cost_min or door_cost_min <= 0:
+		return door_cost
+	var first := a if (a.y < b.y or (a.y == b.y and a.x <= b.x)) else b
+	var second := b if first == a else a
+	var h := absi(hash([seed_value, first.x, first.y, second.x, second.y]))
+	return door_cost_min + h % (door_cost_max - door_cost_min + 1)
+
+
+func _priciest_door() -> int:
+	return door_cost_max if door_cost_max > door_cost_min and door_cost_min > 0 else door_cost
+
+
 func _scaled_amount(rd: RoomData) -> void:
 	if rd.penalty == PENALTY_LOSE_POINTS:
 		rd.amount *= point_scale
@@ -472,7 +490,7 @@ func _route_cost(route: Array[Vector2i]) -> int:
 	var cost := 0
 	for i in range(1, route.size()):
 		var rd: RoomData = rooms[route[i]]
-		cost += door_cost + (rd.amount if rd.penalty == PENALTY_LOSE_POINTS else 0)
+		cost += door_cost_for(route[i - 1], route[i]) + (rd.amount if rd.penalty == PENALTY_LOSE_POINTS else 0)
 	return cost
 
 
@@ -493,7 +511,7 @@ func _safe_route() -> Array[Vector2i]:
 			var rd: RoomData = rooms[n]
 			if rd.penalty == PENALTY_SKIP_ROUND:
 				continue
-			var nc: int = int(cost[c]) + door_cost + (rd.amount if rd.penalty == PENALTY_LOSE_POINTS else 0)
+			var nc: int = int(cost[c]) + door_cost_for(c, n) + (rd.amount if rd.penalty == PENALTY_LOSE_POINTS else 0)
 			if not cost.has(n) or nc < int(cost[n]):
 				cost[n] = nc
 				prev[n] = c
@@ -670,6 +688,7 @@ func _add_door_link(links: Array, a: Vector2i, dir: int, room_a: Vector2i, room_
 	var rec := DoorRecord.new()
 	rec.room_a = room_a
 	rec.room_b = room_b
+	rec.cost = door_cost_for(room_a, room_b)
 	rec.set_meta("key", _ek(a, dir))
 	door_records.append(rec)
 

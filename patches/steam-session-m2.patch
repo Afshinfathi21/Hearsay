@@ -1,0 +1,183 @@
+From 5055a4625d72f75ae3006761d06783f5108a9f3c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 09:18:57 +0000
+Subject: [PATCH] Add SteamSession: host/client SteamMultiplayerPeer connection
+ on match start
+
+---
+ networking/steam/steam_lobby.gd   |  5 ++
+ networking/steam/steam_session.gd | 79 +++++++++++++++++++++++++++++++
+ project.godot                     |  1 +
+ ui/menus/start_scene.gd           | 22 +++++++--
+ 4 files changed, 103 insertions(+), 4 deletions(-)
+ create mode 100644 networking/steam/steam_session.gd
+
+diff --git a/networking/steam/steam_lobby.gd b/networking/steam/steam_lobby.gd
+index 62e2371..abd7a4e 100644
+--- a/networking/steam/steam_lobby.gd
++++ b/networking/steam/steam_lobby.gd
+@@ -46,6 +46,10 @@ func is_host() -> bool:
+ 	return in_lobby and int(_steam.call("getLobbyOwner", lobby_id)) == SteamManager.steam_id
+ 
+ 
++func get_owner_id() -> int:
++	return int(_steam.call("getLobbyOwner", lobby_id)) if in_lobby else 0
++
++
+ func host() -> void:
+ 	if not _ensure_steam():
+ 		return
+@@ -59,6 +63,7 @@ func join(id: int) -> void:
+ 
+ 
+ func leave() -> void:
++	SteamSession.close()
+ 	if in_lobby:
+ 		_steam.call("leaveLobby", lobby_id)
+ 	lobby_id = 0
+diff --git a/networking/steam/steam_session.gd b/networking/steam/steam_session.gd
+new file mode 100644
+index 0000000..8412a19
+--- /dev/null
++++ b/networking/steam/steam_session.gd
+@@ -0,0 +1,79 @@
++extends Node
++## Game-traffic connection, created after the lobby is full and the host presses Start.
++## Host:   SteamSession.host_match()          -> becomes multiplayer server (peer id 1)
++## Client: SteamSession.join_match(host_id)   -> awaits the connection, returns true/false
++## Gameplay code then uses Godot's normal multiplayer API (RPCs, spawners, etc).
++##
++## The peer is created with ClassDB so the project still loads when the extension is absent.
++## create_host(0, []) / create_client(steam_id, 0, []) = (virtual port, options).
++
++signal session_failed(reason: String)
++signal session_closed
++
++const CONNECT_TIMEOUT := 15.0
++
++var peer: MultiplayerPeer
++
++
++func host_match() -> bool:
++	if not _make_peer():
++		return false
++	var err: int = peer.call("create_host", 0, [])
++	if err != OK:
++		return _fail("COULD NOT START HOST (ERROR %d)" % err)
++	multiplayer.multiplayer_peer = peer
++	_watch_connection()
++	return true
++
++
++## Returns true once connected to the host, false on failure or timeout.
++func join_match(host_steam_id: int) -> bool:
++	if not _make_peer():
++		return false
++	var err: int = peer.call("create_client", host_steam_id, 0, [])
++	if err != OK:
++		return _fail("COULD NOT CONNECT TO HOST (ERROR %d)" % err)
++	multiplayer.multiplayer_peer = peer
++	_watch_connection()
++
++	var timer := get_tree().create_timer(CONNECT_TIMEOUT)
++	while multiplayer.multiplayer_peer == peer \
++			and peer.get_connection_status() == MultiplayerPeer.CONNECTION_CONNECTING \
++			and timer.time_left > 0.0:
++		await get_tree().process_frame
++	if peer == null or peer.get_connection_status() != MultiplayerPeer.CONNECTION_CONNECTED:
++		close()
++		return _fail("CONNECTION TO HOST TIMED OUT")
++	return true
++
++
++func close() -> void:
++	if peer != null:
++		peer.close()
++	multiplayer.multiplayer_peer = null
++	peer = null
++	session_closed.emit()
++
++
++func _make_peer() -> bool:
++	if not ClassDB.class_exists("SteamMultiplayerPeer"):
++		return _fail("STEAM MULTIPLAYER PEER EXTENSION IS MISSING")
++	close()
++	peer = ClassDB.instantiate("SteamMultiplayerPeer")
++	return true
++
++
++func _watch_connection() -> void:
++	if not multiplayer.server_disconnected.is_connected(_on_server_disconnected):
++		multiplayer.server_disconnected.connect(_on_server_disconnected)
++
++
++func _on_server_disconnected() -> void:
++	close()
++	session_failed.emit("THE HOST LEFT THE GAME")
++
++
++func _fail(reason: String) -> bool:
++	push_warning(reason)
++	session_failed.emit(reason)
++	return false
+diff --git a/project.godot b/project.godot
+index e1189ca..b0a51d0 100644
+--- a/project.godot
++++ b/project.godot
+@@ -19,6 +19,7 @@ config/icon="res://ui/icon.svg"
+ 
+ SteamManager="*res://networking/steam/steam_manager.gd"
+ SteamLobby="*res://networking/steam/steam_lobby.gd"
++SteamSession="*res://networking/steam/steam_session.gd"
+ 
+ [display]
+ 
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index 2777c86..075200c 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -20,7 +20,8 @@ func _ready() -> void:
+ 	SteamLobby.lobby_changed.connect(_on_lobby_changed)
+ 	SteamLobby.lobby_failed.connect(_on_lobby_failed)
+ 	SteamLobby.lobby_left.connect(menus.show_lobby_connect)
+-	SteamLobby.match_starting.connect(_load_level)
++	SteamLobby.match_starting.connect(_on_match_starting)
++	SteamSession.session_failed.connect(_on_lobby_failed)
+ 
+ 
+ func _use_steam() -> bool:
+@@ -59,15 +60,28 @@ func _on_ready_toggled(is_ready: bool) -> void:
+ 
+ func _on_start() -> void:
+ 	if _use_steam():
+-		# Host only (the button is hidden for clients). Everyone, host included,
+-		# loads the level when SteamLobby emits match_starting.
+-		SteamLobby.start_match(level_path)
++		# Host only (the button is hidden for clients). The host opens the game
++		# connection FIRST so clients have something to connect to, then announces
++		# the level through the lobby.
++		if SteamSession.host_match():
++			SteamLobby.start_match(level_path)
+ 		return
+ 	if _players.is_empty() or not _players[0].get("ready", false):
+ 		return
+ 	_load_level(level_path)
+ 
+ 
++func _on_match_starting(path: String) -> void:
++	if SteamLobby.is_host():
++		_load_level(path)
++		return
++	menus.show_loading("CONNECTING TO HOST")
++	if await SteamSession.join_match(SteamLobby.get_owner_id()):
++		_load_level(path)
++	else:
++		menus.show_lobby_connect()
++
++
+ func _on_leave_lobby() -> void:
+ 	if _use_steam():
+ 		SteamLobby.leave()
+-- 
+2.43.0
+

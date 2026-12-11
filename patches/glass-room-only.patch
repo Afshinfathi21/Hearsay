@@ -1,0 +1,2267 @@
+From 3545776ebee6e6154055c03d4ca63d3a69b1a458 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 09:41:28 +0000
+Subject: [PATCH] Glass Room: sounds, fades, HUD polish, 105 secrets, round
+ modifiers, secrecy/modifier/HUD tests
+
+---
+ .../Gestures/Controllers/gesture_input.gd     |  80 +-
+ Levels/Glass Room/DESIGN.md                   |  32 +-
+ Levels/Glass Room/Data/README.md              |   2 +-
+ Levels/Glass Room/Data/secrets.json           | 771 +++++++++++++++++-
+ Levels/Glass Room/README.md                   |  11 +-
+ .../Glass Room/Scripts/glass_room_config.gd   |   5 +
+ Levels/Glass Room/Scripts/glass_room_match.gd |   6 +
+ .../Glass Room/Scripts/glass_room_modifier.gd |  84 ++
+ .../Scripts/glass_room_modifier.gd.uid        |   1 +
+ Levels/Glass Room/Scripts/glass_room_net.gd   | 245 +++++-
+ Levels/Glass Room/Scripts/glass_room_sfx.gd   |  39 +
+ .../Glass Room/Scripts/glass_room_sfx.gd.uid  |   1 +
+ tests/glass_room_match_test.gd                |   2 +-
+ tests/glass_room_modifier_test.gd             | 203 +++++
+ tests/glass_room_modifier_test.gd.uid         |   1 +
+ tests/glass_room_net_test.gd                  | 169 ++++
+ tests/glass_room_net_test.gd.uid              |   1 +
+ tests/glass_room_net_test.tscn                |   6 +
+ tests/glass_room_secrecy_test.gd              | 163 ++++
+ tests/glass_room_secrecy_test.gd.uid          |   1 +
+ 20 files changed, 1803 insertions(+), 20 deletions(-)
+ create mode 100644 Levels/Glass Room/Scripts/glass_room_modifier.gd
+ create mode 100644 Levels/Glass Room/Scripts/glass_room_modifier.gd.uid
+ create mode 100644 Levels/Glass Room/Scripts/glass_room_sfx.gd
+ create mode 100644 Levels/Glass Room/Scripts/glass_room_sfx.gd.uid
+ create mode 100644 tests/glass_room_modifier_test.gd
+ create mode 100644 tests/glass_room_modifier_test.gd.uid
+ create mode 100644 tests/glass_room_net_test.gd
+ create mode 100644 tests/glass_room_net_test.gd.uid
+ create mode 100644 tests/glass_room_net_test.tscn
+ create mode 100644 tests/glass_room_secrecy_test.gd
+ create mode 100644 tests/glass_room_secrecy_test.gd.uid
+
+diff --git a/Gameplay/Gestures/Controllers/gesture_input.gd b/Gameplay/Gestures/Controllers/gesture_input.gd
+index 4849575..ea20a05 100644
+--- a/Gameplay/Gestures/Controllers/gesture_input.gd
++++ b/Gameplay/Gestures/Controllers/gesture_input.gd
+@@ -26,6 +26,17 @@ var active_side := GesturePose.RIGHT
+ ## A comfortable place for a hand that was just raised (in front of the shoulder).
+ const ARM_START := Vector3(0.12, 0.05, 0.32)
+ 
++## Handicaps for a round (set through GlassRoomModifier on the performer's machine; nothing here is networked).
++## A locked arm hangs down and cannot be raised. In slow motion every movement is rate-limited, and the limited
++## pose (`output_pose()`) is what both the controller and the network get.
++const SLOW_HAND_SPEED := 0.25      # metres per second
++const SLOW_ANGLE_SPEED := 35.0     # degrees per second (head, torso, wrist)
++const SLOW_SHRUG_SPEED := 0.6      # full shrug per second
++
++var arm_locked: Array = [false, false]
++var slow_motion := false
++
++var _slow := GesturePose.new()
+ var _holding := -1
+ var _head_mode := false
+ var _held: Dictionary = {}     # keycode -> true while held
+@@ -59,7 +70,7 @@ func _input(event: InputEvent) -> void:
+ 		set_key_held(key.keycode, key.pressed)
+ 
+ 
+-func _process(_delta: float) -> void:
++func _process(delta: float) -> void:
+ 	if not enabled:
+ 		return
+ 	pose.torso_lean = lean_forward_degrees if _held.get(KEY_Q, false) else 0.0
+@@ -68,8 +79,9 @@ func _process(_delta: float) -> void:
+ 		side = lean_side_degrees * (-1.0 if _held.get(KEY_SHIFT, false) else 1.0)
+ 	pose.torso_side = side
+ 	pose.shrug = 1.0 if _held.get(KEY_H, false) else pose.shrug if _library_shrug else 0.0
++	_enforce_locks()
+ 	if controller != null:
+-		controller.set_target_pose(pose)
++		controller.set_target_pose(_step_output(delta))
+ 
+ 
+ var _library_shrug := false
+@@ -78,6 +90,8 @@ var _library_shrug := false
+ # ------------------------------------------------------------------ actions (also used by tests)
+ 
+ func raise_arm(side: int) -> void:
++	if arm_locked[side]:
++		return
+ 	if not pose.arm_active[side]:
+ 		pose.arm_active[side] = true
+ 		if (pose.arm_target[side] as Vector3).distance_to(GesturePose.ARM_DOWN) < 0.05:
+@@ -86,6 +100,8 @@ func raise_arm(side: int) -> void:
+ 
+ 
+ func move_hand(side: int, relative: Vector2) -> void:
++	if arm_locked[side]:
++		return
+ 	raise_arm(side)
+ 	var t: Vector3 = pose.arm_target[side]
+ 	t.x += relative.x * mouse_sensitivity * (1.0 if side == GesturePose.RIGHT else -1.0)   # mouse right = character's right
+@@ -94,6 +110,8 @@ func move_hand(side: int, relative: Vector2) -> void:
+ 
+ 
+ func push_hand_depth(side: int, amount: float) -> void:
++	if arm_locked[side]:
++		return
+ 	raise_arm(side)
+ 	var t: Vector3 = pose.arm_target[side]
+ 	t.z += amount
+@@ -102,11 +120,15 @@ func push_hand_depth(side: int, amount: float) -> void:
+ 
+ func set_hand_preset(preset: int, side := -1) -> void:
+ 	var s := active_side if side < 0 else side
++	if arm_locked[s]:
++		return
+ 	pose.hand[s] = preset
+ 
+ 
+ func roll_wrist(degrees: float, side := -1) -> void:
+ 	var s := active_side if side < 0 else side
++	if arm_locked[s]:
++		return
+ 	pose.hand_roll[s] = clampf(pose.hand_roll[s] + degrees, -GesturePose.ROLL_MAX, GesturePose.ROLL_MAX)
+ 
+ 
+@@ -134,6 +156,8 @@ func lower_arms() -> void:
+ func reset_all() -> void:
+ 	pose = GesturePose.new()
+ 	_library_shrug = false
++	_slow = pose.copy()
++	_enforce_locks()
+ 
+ 
+ func apply_library(pose_name: String) -> void:
+@@ -142,6 +166,58 @@ func apply_library(pose_name: String) -> void:
+ 		return
+ 	pose = p
+ 	_library_shrug = p.shrug > 0.0
++	_enforce_locks()
++
++
++## Tie (or free) one arm for the round. A tied arm drops at once and nothing can raise it.
++func set_arm_locked(side: int, locked: bool) -> void:
++	arm_locked[side] = locked
++	if locked and active_side == side:
++		active_side = 1 - side
++	_enforce_locks()
++
++
++## Slow motion on or off. Starts from the current pose, so nothing jumps.
++func set_slow_motion(on: bool) -> void:
++	if on and not slow_motion:
++		_slow = pose.copy()
++	slow_motion = on
++
++
++## The pose to show and to send: the player's pose, or its rate-limited version in slow motion.
++func output_pose() -> GesturePose:
++	return _slow if slow_motion else pose
++
++
++func _enforce_locks() -> void:
++	for side in 2:
++		if arm_locked[side]:
++			pose.arm_active[side] = false
++			pose.arm_target[side] = GesturePose.ARM_DOWN
++			pose.hand[side] = GesturePose.Hand.RELAXED
++			pose.hand_roll[side] = 0.0
++
++
++func _step_output(delta: float) -> GesturePose:
++	if not slow_motion:
++		return pose
++	var want := pose
++	var hand_step := SLOW_HAND_SPEED * delta
++	var angle_step := SLOW_ANGLE_SPEED * delta
++	for side in 2:
++		_slow.arm_active[side] = want.arm_active[side]
++		_slow.hand[side] = want.hand[side]
++		_slow.arm_target[side] = (_slow.arm_target[side] as Vector3).move_toward(want.arm_target[side] as Vector3, hand_step)
++		_slow.hand_roll[side] = move_toward(float(_slow.hand_roll[side]), float(want.hand_roll[side]), angle_step)
++	_slow.head_yaw = move_toward(_slow.head_yaw, want.head_yaw, angle_step)
++	_slow.head_pitch = move_toward(_slow.head_pitch, want.head_pitch, angle_step)
++	_slow.head_tilt = move_toward(_slow.head_tilt, want.head_tilt, angle_step)
++	_slow.torso_lean = move_toward(_slow.torso_lean, want.torso_lean, angle_step)
++	_slow.torso_side = move_toward(_slow.torso_side, want.torso_side, angle_step)
++	_slow.torso_twist = move_toward(_slow.torso_twist, want.torso_twist, angle_step)
++	_slow.shrug = move_toward(_slow.shrug, want.shrug, SLOW_SHRUG_SPEED * delta)
++	_slow.posture = want.posture
++	return _slow
+ 
+ 
+ func set_key_held(keycode: int, held: bool) -> void:
+diff --git a/Levels/Glass Room/DESIGN.md b/Levels/Glass Room/DESIGN.md
+index b6594e9..9ab14db 100644
+--- a/Levels/Glass Room/DESIGN.md	
++++ b/Levels/Glass Room/DESIGN.md	
+@@ -466,7 +466,8 @@ elimination systems.
+ | Shadow | silhouette shader / render path | moderate; art work |
+ | Objects Only | props and interaction | most work; breaks the "nothing in the room" rule |
+ 
+-None is in the MVP.
++None is in the MVP. **Built later (section 21):** One-Handed (left or right), Slow Motion and Limited Movement.
++Reverse, Frozen Face, Two Concepts, Shadow and Objects Only are still open.
+ 
+ ---
+ 
+@@ -679,10 +680,37 @@ Performer confirm (D5 fallback) is off by default. Format: `Data/README.md`. Hos
+   `secret_assigned` (performer only), `guess_result` (guesser only: result code and guesses left), `guess_ticker`
+   (performer only, per config), `observer_solved`, `box_locking`, `idle_nudge` (performer only), `reveal`, `scores`,
+   `round_aborted`, `player_left`, `match_summary`. M8 maps these to RPCs.
+-* `round_state` carries only state, round, performer, category, difficulty and time left.
++* `round_state` carries only state, round, performer, category, difficulty, modifier (section 21) and time left.
+ * Covered edge cases: 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15. Joining is only possible while loading; a loading
+   timeout drops players who never get ready.
+ * New config values: `load_timeout` (30 s), `round_setup_time` (2 s), `abort_notice_time` (3 s).
+ * Team mode scoring: a correct team answer gives every observer the first-correct points.
+ * Bots peek at the host's secret to "guess well"; they exist only for offline play and tests.
+ * Result for the shared layer (D10): `result()` returns points per player, eliminated ids and the end reason.
++
++---
++
++## 21. Stage 2 progress: finishing the level (polish, content, modifiers)
++
++* **Sound** (`glass_room_sfx.gd`, extends the shared `Sfx`): synthesised, no files. Clock ticks in the last 10 s of a
++  performance (faster in the last 3 s) and in the last 3 s of preparation; go, round, correct, wrong, reject, someone
++  else solved it, box locking, idle nudge, reveal, score, cancelled, win. Replace with real samples by editing `_stream`.
++* **Fade** between the rooms: 0.35 s to black, move, 0.5 s back. A second move that starts early finishes the first.
++* **HUD** (`glass_room_net.gd`): one column at the top (clock, timer bar that turns red in the last 10 s, role banner,
++  handicap banner, secret card), live scores top right, the performer's control hints at the bottom and the performer's
++  guess log on the left (last 8 guesses).
++* **Content**: 105 secrets (was 44): 28 objects, 30 actions, 18 situations, 16 abstract, 13 scenarios. The deck-overlap
++  test caught typo-level clashes (for example "sweeping" and "sleeping", "flight" and "fright"), so new entries must pass
++  `glass_room_secrets_test.gd`.
++* **Modifiers** (`glass_room_modifier.gd`): `GlassRoomConfig.modifier_chance` (default 0.3) and `modifiers` (empty = all).
++  Rolled by the host with its own generator, so they never change which secrets a seed gives and never change points.
++  They travel in the public `round_state` (everyone sees the handicap) and are enforced on the performer's machine:
++  * *Left / Right arm tied*: the arm hangs down and nothing (mouse, hand keys, library poses) can raise it.
++  * *Slow motion*: hand 0.25 m/s, head, torso and wrist 35 degrees/s. The limit applies to what is sent, so observers see it.
++  * *Stay on the spot*: the performer is held inside a 0.6 m circle round the spawn point (jumping and gestures still work).
++* **Tests**: `glass_room_secrecy_test.gd` records every message an observer could receive over 48 full matches in 6
++  config variants (guess mode, ticker, early end, confirm) with a modifier in every round, and fails on any secret, id or
++  answer before the reveal; it also checks routing and that the network script has only three RPCs.
++  `glass_room_modifier_test.gd` covers the roll, the tied arm, slow motion and the match rules.
++  `glass_room_net_test.gd` drives the HUD, ticks, sounds and fade; it needs the autoloads, so it runs as a scene.
++* Not done: voice chat (needs Steam voice, not in the project), and a real-network playtest with several players.
+diff --git a/Levels/Glass Room/Data/README.md b/Levels/Glass Room/Data/README.md
+index 84033a2..1b18912 100644
+--- a/Levels/Glass Room/Data/README.md	
++++ b/Levels/Glass Room/Data/README.md	
+@@ -2,7 +2,7 @@
+ 
+ * `glass_room_config.tres` (`GlassRoomConfig`): every timing and rule number (timings, guess limit and mode, ticker,
+   early end, secret filters, scoring values). Tune here, not in code.
+-* `secrets.json`: the secret library (44 secrets in 5 categories). Custom content uses the same format and is loaded from
++* `secrets.json`: the secret library (105 secrets in 5 categories). Custom content uses the same format and is loaded from
+   `GlassRoomConfig.custom_library_path`; invalid entries are skipped and reported.
+ 
+ Entry format:
+diff --git a/Levels/Glass Room/Data/secrets.json b/Levels/Glass Room/Data/secrets.json
+index b37bed1..eb5daab 100644
+--- a/Levels/Glass Room/Data/secrets.json	
++++ b/Levels/Glass Room/Data/secrets.json	
+@@ -598,6 +598,775 @@
+     ]
+    ],
+    "groups_required": 1
++  },
++  {
++   "id": "obj_bicycle",
++   "text": "bicycle",
++   "category": "object",
++   "difficulty": 1,
++   "answers": [
++    "bike",
++    "cycle"
++   ]
++  },
++  {
++   "id": "obj_telescope",
++   "text": "telescope",
++   "category": "object",
++   "difficulty": 2
++  },
++  {
++   "id": "obj_saw",
++   "text": "saw",
++   "category": "object",
++   "difficulty": 1,
++   "answers": [
++    "hand saw"
++   ]
++  },
++  {
++   "id": "obj_broom",
++   "text": "broom",
++   "category": "object",
++   "difficulty": 1,
++   "answers": [
++    "sweeping brush"
++   ]
++  },
++  {
++   "id": "obj_toaster",
++   "text": "toaster",
++   "category": "object",
++   "difficulty": 2
++  },
++  {
++   "id": "obj_trumpet",
++   "text": "trumpet",
++   "category": "object",
++   "difficulty": 2,
++   "answers": [
++    "horn",
++    "bugle"
++   ]
++  },
++  {
++   "id": "obj_violin",
++   "text": "violin",
++   "category": "object",
++   "difficulty": 2,
++   "answers": [
++    "fiddle"
++   ]
++  },
++  {
++   "id": "obj_wheelbarrow",
++   "text": "wheelbarrow",
++   "category": "object",
++   "difficulty": 3
++  },
++  {
++   "id": "obj_drill",
++   "text": "drill",
++   "category": "object",
++   "difficulty": 2,
++   "answers": [
++    "power drill"
++   ]
++  },
++  {
++   "id": "obj_stethoscope",
++   "text": "stethoscope",
++   "category": "object",
++   "difficulty": 3
++  },
++  {
++   "id": "obj_fan",
++   "text": "fan",
++   "category": "object",
++   "difficulty": 1,
++   "answers": [
++    "electric fan"
++   ]
++  },
++  {
++   "id": "obj_backpack",
++   "text": "backpack",
++   "category": "object",
++   "difficulty": 1,
++   "answers": [
++    "rucksack",
++    "school bag"
++   ]
++  },
++  {
++   "id": "obj_microphone",
++   "text": "microphone",
++   "category": "object",
++   "difficulty": 2,
++   "answers": [
++    "mic"
++   ]
++  },
++  {
++   "id": "obj_skateboard",
++   "text": "skateboard",
++   "category": "object",
++   "difficulty": 2,
++   "answers": [
++    "skate board"
++   ]
++  },
++  {
++   "id": "obj_flashlight",
++   "text": "flashlight",
++   "category": "object",
++   "difficulty": 1,
++   "answers": [
++    "torch"
++   ]
++  },
++  {
++   "id": "obj_vacuum",
++   "text": "vacuum cleaner",
++   "category": "object",
++   "difficulty": 2,
++   "answers": [
++    "vacuum",
++    "hoover"
++   ]
++  },
++  {
++   "id": "act_cook",
++   "text": "cooking",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "cook",
++    "chef"
++   ]
++  },
++  {
++   "id": "act_drive",
++   "text": "driving a car",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "driving",
++    "drive",
++    "driver"
++   ]
++  },
++  {
++   "id": "act_brush_teeth",
++   "text": "brushing teeth",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "brush teeth",
++    "brushing your teeth"
++   ]
++  },
++  {
++   "id": "act_clap",
++   "text": "clapping",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "clap",
++    "applause",
++    "applauding"
++   ]
++  },
++  {
++   "id": "act_run",
++   "text": "running",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "run",
++    "jogging",
++    "jog",
++    "sprinting"
++   ]
++  },
++  {
++   "id": "act_cry",
++   "text": "crying",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "cry",
++    "weeping",
++    "sobbing"
++   ]
++  },
++  {
++   "id": "act_laugh",
++   "text": "laughing",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "laugh",
++    "giggling"
++   ]
++  },
++  {
++   "id": "act_yawn",
++   "text": "yawning",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "yawn"
++   ]
++  },
++  {
++   "id": "act_chop_wood",
++   "text": "chopping wood",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "chop wood",
++    "cutting wood",
++    "lumberjack"
++   ]
++  },
++  {
++   "id": "act_ice_skate",
++   "text": "ice skating",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "skating",
++    "skate"
++   ]
++  },
++  {
++   "id": "act_ski",
++   "text": "skiing",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "ski",
++    "skier"
++   ]
++  },
++  {
++   "id": "act_golf",
++   "text": "playing golf",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "golf",
++    "golfing"
++   ]
++  },
++  {
++   "id": "act_mop",
++   "text": "mopping the floor",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "mopping",
++    "mop",
++    "cleaning the floor"
++   ]
++  },
++  {
++   "id": "act_typing",
++   "text": "typing",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "type",
++    "typist",
++    "using a keyboard"
++   ]
++  },
++  {
++   "id": "act_wave",
++   "text": "waving goodbye",
++   "category": "action",
++   "difficulty": 1,
++   "answers": [
++    "wave",
++    "waving",
++    "saying goodbye"
++   ]
++  },
++  {
++   "id": "act_hitchhike",
++   "text": "hitchhiking",
++   "category": "action",
++   "difficulty": 3,
++   "answers": [
++    "hitchhike",
++    "thumbing a ride"
++   ]
++  },
++  {
++   "id": "act_surf",
++   "text": "surfing",
++   "category": "action",
++   "difficulty": 2,
++   "answers": [
++    "surf",
++    "surfer"
++   ]
++  },
++  {
++   "id": "act_sew",
++   "text": "sewing",
++   "category": "action",
++   "difficulty": 3,
++   "answers": [
++    "sew",
++    "stitching"
++   ]
++  },
++  {
++   "id": "sit_lost_purse",
++   "text": "losing your purse",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "lost purse",
++    "lost my purse",
++    "lost wallet",
++    "lost my wallet",
++    "missing wallet"
++   ],
++   "groups": [
++    [
++     "lost",
++     "lose",
++     "losing",
++     "missing",
++     "cant find"
++    ],
++    [
++     "purse",
++     "wallet",
++     "bag"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "sit_hot_soup",
++   "text": "burning your tongue on hot soup",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "hot soup",
++    "burnt tongue"
++   ],
++   "groups": [
++    [
++     "burn",
++     "burnt",
++     "hot",
++     "scald",
++     "scalded"
++    ],
++    [
++     "tongue",
++     "soup",
++     "coffee"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "sit_dentist",
++   "text": "at the dentist",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "dentist",
++    "dental check up"
++   ]
++  },
++  {
++   "id": "sit_traffic_jam",
++   "text": "stuck in traffic",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "traffic jam",
++    "stuck in a traffic jam"
++   ],
++   "groups": [
++    [
++     "stuck",
++     "trapped",
++     "sitting",
++     "waiting"
++    ],
++    [
++     "traffic",
++     "jam"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "sit_wedding",
++   "text": "being at a wedding",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "wedding",
++    "getting married"
++   ]
++  },
++  {
++   "id": "sit_surprise_party",
++   "text": "a surprise party",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "surprise",
++    "surprise birthday party"
++   ]
++  },
++  {
++   "id": "sit_haircut",
++   "text": "getting a haircut",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "haircut",
++    "barber",
++    "hairdresser"
++   ]
++  },
++  {
++   "id": "sit_missed_plane",
++   "text": "missing your plane",
++   "category": "situation",
++   "difficulty": 3,
++   "answers": [
++    "missed flight",
++    "missed plane",
++    "missing a flight",
++    "missed my flight"
++   ],
++   "groups": [
++    [
++     "plane",
++     "flight",
++     "airport"
++    ],
++    [
++     "miss",
++     "missed",
++     "missing",
++     "late",
++     "rush",
++     "rushing"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "sit_exam",
++   "text": "taking a difficult exam",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "exam",
++    "taking an exam",
++    "school test"
++   ]
++  },
++  {
++   "id": "sit_waiting_line",
++   "text": "waiting in a long queue",
++   "category": "situation",
++   "difficulty": 2,
++   "answers": [
++    "waiting in line",
++    "long line",
++    "queue"
++   ],
++   "groups": [
++    [
++     "waiting",
++     "wait",
++     "standing"
++    ],
++    [
++     "queue",
++     "line"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "abs_hope",
++   "text": "hope",
++   "category": "abstract",
++   "difficulty": 3,
++   "answers": [
++    "hopeful",
++    "hoping"
++   ]
++  },
++  {
++   "id": "abs_silence",
++   "text": "silence",
++   "category": "abstract",
++   "difficulty": 2,
++   "answers": [
++    "quiet",
++    "silent"
++   ]
++  },
++  {
++   "id": "abs_pride",
++   "text": "pride",
++   "category": "abstract",
++   "difficulty": 3,
++   "answers": [
++    "proud"
++   ]
++  },
++  {
++   "id": "abs_boredom",
++   "text": "boredom",
++   "category": "abstract",
++   "difficulty": 2,
++   "answers": [
++    "bored"
++   ]
++  },
++  {
++   "id": "abs_anger",
++   "text": "anger",
++   "category": "abstract",
++   "difficulty": 2,
++   "answers": [
++    "angry",
++    "rage",
++    "fury",
++    "furious"
++   ]
++  },
++  {
++   "id": "abs_trust",
++   "text": "trust",
++   "category": "abstract",
++   "difficulty": 3,
++   "answers": [
++    "trusting"
++   ]
++  },
++  {
++   "id": "abs_loneliness",
++   "text": "loneliness",
++   "category": "abstract",
++   "difficulty": 3,
++   "answers": [
++    "lonely",
++    "alone"
++   ]
++  },
++  {
++   "id": "abs_memory",
++   "text": "memory",
++   "category": "abstract",
++   "difficulty": 3,
++   "answers": [
++    "remembering",
++    "nostalgia",
++    "remember"
++   ]
++  },
++  {
++   "id": "abs_patience",
++   "text": "patience",
++   "category": "abstract",
++   "difficulty": 3,
++   "answers": [
++    "being patient"
++   ]
++  },
++  {
++   "id": "scn_burglar",
++   "text": "a burglar sneaking into a house",
++   "category": "scenario",
++   "difficulty": 3,
++   "answers": [
++    "burglary"
++   ],
++   "groups": [
++    [
++     "burglar",
++     "thief",
++     "robber",
++     "intruder"
++    ],
++    [
++     "sneak",
++     "sneaking",
++     "house",
++     "home",
++     "window",
++     "break in"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_baker_souffle",
++   "text": "a baker whose soufflé collapses",
++   "category": "scenario",
++   "difficulty": 3,
++   "groups": [
++    [
++     "baker",
++     "chef",
++     "cook"
++    ],
++    [
++     "collapse",
++     "collapses",
++     "collapsed",
++     "fall",
++     "falls",
++     "flop",
++     "ruined"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_dog_walk",
++   "text": "a dog dragging its owner down the street",
++   "category": "scenario",
++   "difficulty": 3,
++   "answers": [
++    "dog pulling owner"
++   ],
++   "groups": [
++    [
++     "dog",
++     "puppy"
++    ],
++    [
++     "drag",
++     "dragging",
++     "pulling",
++     "pull",
++     "leash",
++     "walk",
++     "walking"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_forgot_anniversary",
++   "text": "forgetting your own anniversary",
++   "category": "scenario",
++   "difficulty": 3,
++   "groups": [
++    [
++     "forget",
++     "forgot",
++     "forgetting",
++     "forgotten"
++    ],
++    [
++     "anniversary",
++     "birthday"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_astronaut",
++   "text": "an astronaut floating in space",
++   "category": "scenario",
++   "difficulty": 3,
++   "answers": [
++    "floating in space"
++   ],
++   "groups": [
++    [
++     "astronaut",
++     "spaceman",
++     "cosmonaut"
++    ],
++    [
++     "float",
++     "floating",
++     "space",
++     "zero gravity",
++     "weightless"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_pirate",
++   "text": "a pirate digging for treasure",
++   "category": "scenario",
++   "difficulty": 3,
++   "groups": [
++    [
++     "pirate"
++    ],
++    [
++     "treasure",
++     "map",
++     "dig",
++     "digging",
++     "chest"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_waiter",
++   "text": "a waiter dropping a tray of drinks",
++   "category": "scenario",
++   "difficulty": 3,
++   "groups": [
++    [
++     "waiter",
++     "waitress",
++     "server"
++    ],
++    [
++     "drop",
++     "dropped",
++     "dropping",
++     "spill",
++     "spilled",
++     "tray"
++    ]
++   ],
++   "groups_required": 2
++  },
++  {
++   "id": "scn_cheating",
++   "text": "a teacher catching a student cheating",
++   "category": "scenario",
++   "difficulty": 3,
++   "groups": [
++    [
++     "teacher",
++     "professor"
++    ],
++    [
++     "cheat",
++     "cheating",
++     "caught",
++     "copying"
++    ]
++   ],
++   "groups_required": 2
+   }
+  ]
+-}
+\ No newline at end of file
++}
+diff --git a/Levels/Glass Room/README.md b/Levels/Glass Room/README.md
+index f74f3fd..2fbf545 100644
+--- a/Levels/Glass Room/README.md	
++++ b/Levels/Glass Room/README.md	
+@@ -4,7 +4,7 @@ A multiplayer pantomime level. One player (the performer) stands alone in a lit
+ acts out a secret concept using only their body. The other players (the observers) watch
+ through a large glass wall, discuss by voice, and submit guesses.
+ 
+-**Status: Stage 2. Gesture system (M1–M4) and environment (M5) built; see DESIGN.md sections 17 and 18.**
++**Status: playable. Gesture system, environment, secrets, round logic, networking, HUD, sound, handicaps and a 105-secret deck are built; see DESIGN.md sections 17 to 21.**
+ Read [`DESIGN.md`](DESIGN.md) for the complete design, architecture and roadmap.
+ 
+ ## What lives here
+@@ -24,3 +24,12 @@ Everything specific to this level. Shared systems stay outside it.
+ * `assets/glass_room/`: models, materials, textures and audio made for this level.
+ * `tests/`: headless tests, as for every other level. Glass Room tests are named
+   `glass_room_*_test.gd`, gesture tests `gesture_*_test.gd`.
++
++Run the Glass Room tests (`<godot>` = Godot 4.7):
++
++```
++for t in glass_room_secrets glass_room_match glass_room_modifier glass_room_secrecy; do
++  <godot> --headless --path . --script res://tests/${t}_test.gd
++done
++<godot> --headless --path . res://tests/glass_room_net_test.tscn      # needs the autoloads, so it runs as a scene
++```
+diff --git a/Levels/Glass Room/Scripts/glass_room_config.gd b/Levels/Glass Room/Scripts/glass_room_config.gd
+index 72c7afc..f76e269 100644
+--- a/Levels/Glass Room/Scripts/glass_room_config.gd	
++++ b/Levels/Glass Room/Scripts/glass_room_config.gd	
+@@ -43,3 +43,8 @@ enum EarlyEnd { OFF, ALL_CORRECT, FIRST_CORRECT }
+ @export var performer_points_per_solver := 4
+ @export var performer_speed_bonus_max := 4
+ @export var wrong_guess_penalty := 0
++
++@export_group("Modifiers (DESIGN.md section 11)")
++@export_range(0.0, 1.0) var modifier_chance := 0.3          # chance that a round gets a handicap for the performer
++## Which handicaps may be rolled (ids from GlassRoomModifier); empty = all of them.
++@export var modifiers: Array[String] = []
+diff --git a/Levels/Glass Room/Scripts/glass_room_match.gd b/Levels/Glass Room/Scripts/glass_room_match.gd
+index e4a6d37..e7abe04 100644
+--- a/Levels/Glass Room/Scripts/glass_room_match.gd	
++++ b/Levels/Glass Room/Scripts/glass_room_match.gd	
+@@ -19,6 +19,7 @@ enum EndReason { NONE, COMPLETED, ABANDONED, HOST_LEFT }
+ var config: GlassRoomConfig
+ var library: GlassSecretLibrary
+ var rng := RandomNumberGenerator.new()
++var mod_rng := RandomNumberGenerator.new()   # modifiers have their OWN generator: they never depend on, or change, the secret picks
+ 
+ var state: State = State.LOADING
+ var now := 0.0                         # host clock (seconds)
+@@ -31,6 +32,7 @@ var queue: Array[int] = []             # who still has to perform
+ var performed: Array[int] = []
+ var performer := -1
+ var secret: GlassSecret
++var modifier := GlassRoomModifier.NONE   # this round's handicap for the performer (public: everybody is told)
+ var book: GuessBook
+ var used_secret_ids := PackedStringArray()
+ var last_category := ""
+@@ -48,6 +50,7 @@ func _init(p_config: GlassRoomConfig, p_library: GlassSecretLibrary, p_players:
+ 	library = p_library
+ 	players = p_players.duplicate()
+ 	rng.seed = seed_value
++	mod_rng.seed = seed_value ^ 0x4D4F44
+ 	for p in players:
+ 		scores[p] = 0
+ 
+@@ -163,6 +166,7 @@ func abort_round(reason: String) -> void:
+ 		queue.push_front(performer)
+ 		performed.erase(performer)
+ 	secret = null
++	modifier = GlassRoomModifier.NONE
+ 	book = null
+ 	performer = -1
+ 	round_points = {}
+@@ -322,6 +326,7 @@ func _pick_next() -> void:
+ 		return
+ 	used_secret_ids.append(secret.id)
+ 	last_category = secret.category
++	modifier = GlassRoomModifier.roll(mod_rng, config.modifier_chance, config.modifiers)
+ 	round_index += 1
+ 	book = null
+ 	_send(performer, "secret_assigned", {"round": round_index, "secret": secret.text})
+@@ -353,6 +358,7 @@ func _public_state() -> Dictionary:
+ 		"state": state, "round": round_index, "performer": performer,
+ 		"category": secret.category if secret != null else "",
+ 		"difficulty": secret.difficulty if secret != null else 0,
++		"modifier": modifier if secret != null else GlassRoomModifier.NONE,
+ 		"time_left": time_left(),
+ 	}
+ 
+diff --git a/Levels/Glass Room/Scripts/glass_room_modifier.gd b/Levels/Glass Room/Scripts/glass_room_modifier.gd
+new file mode 100644
+index 0000000..eb8f5ca
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_modifier.gd	
+@@ -0,0 +1,84 @@
++class_name GlassRoomModifier
++extends RefCounted
++## Round modifiers (DESIGN.md section 11): a handicap that makes the performer's job harder and the round funnier.
++##
++## The host rolls one per round with its OWN random generator (never the one that picks secrets), so a modifier can
++## neither depend on the secret nor change which secrets a seed produces. The id travels in the public `round_state`
++## message, so everybody knows the handicap; only the performer's machine enforces it:
++##
++##   ONE_HANDED_LEFT / RIGHT   that arm cannot be raised (it hangs down all round)
++##   SLOW_MOTION               hands, head and body can only move slowly (the limit applies to what is sent, too)
++##   LIMITED_MOVEMENT          the performer cannot leave a small circle (gestures and jumping still work)
++##
++## "Frozen Face", "Reverse", "Two Concepts", "Shadow" and "Objects Only" from the design need a face system, new
++## content or new rendering and are not part of this set.
++
++const NONE := ""
++const ONE_HANDED_LEFT := "one_handed_left"
++const ONE_HANDED_RIGHT := "one_handed_right"
++const SLOW_MOTION := "slow_motion"
++const LIMITED_MOVEMENT := "limited_movement"
++
++const ALL: Array[String] = [ONE_HANDED_LEFT, ONE_HANDED_RIGHT, SLOW_MOTION, LIMITED_MOVEMENT]
++
++const LABELS := {
++	ONE_HANDED_LEFT: "LEFT ARM TIED",
++	ONE_HANDED_RIGHT: "RIGHT ARM TIED",
++	SLOW_MOTION: "SLOW MOTION",
++	LIMITED_MOVEMENT: "STAY ON THE SPOT",
++}
++const DESCRIPTIONS := {
++	ONE_HANDED_LEFT: "The performer cannot use their left arm.",
++	ONE_HANDED_RIGHT: "The performer cannot use their right arm.",
++	SLOW_MOTION: "The performer can only move slowly.",
++	LIMITED_MOVEMENT: "The performer cannot walk around.",
++}
++
++## How far from the spawn point the performer may walk under LIMITED_MOVEMENT (metres).
++const MOVEMENT_RADIUS := 0.6
++
++
++## Which modifier does this round get? `allowed` empty means all of them. Always consumes the same number of random
++## numbers, so the sequence of rolls does not depend on the chance setting.
++static func roll(rng: RandomNumberGenerator, chance: float, allowed: Array[String] = []) -> String:
++	var pool: Array[String] = []
++	for id in ALL:
++		if allowed.is_empty() or allowed.has(id):
++			pool.append(id)
++	var hit := rng.randf()
++	var pick := rng.randi_range(0, maxi(0, pool.size() - 1))
++	if pool.is_empty() or hit >= chance:
++		return NONE
++	return pool[pick]
++
++
++static func is_valid(id: String) -> bool:
++	return id == NONE or ALL.has(id)
++
++
++static func label(id: String) -> String:
++	return str(LABELS.get(id, ""))
++
++
++static func description(id: String) -> String:
++	return str(DESCRIPTIONS.get(id, ""))
++
++
++## Put the restriction on the performer's gesture input (or lift every restriction with NONE).
++static func apply(input: GestureInput, id: String) -> void:
++	if input == null:
++		return
++	input.set_arm_locked(GesturePose.LEFT, id == ONE_HANDED_LEFT)
++	input.set_arm_locked(GesturePose.RIGHT, id == ONE_HANDED_RIGHT)
++	input.set_slow_motion(id == SLOW_MOTION)
++
++
++## Where the performer is allowed to stand: the point `anchor` itself, or the closest point inside the circle.
++static func clamp_position(id: String, anchor: Vector3, pos: Vector3) -> Vector3:
++	if id != LIMITED_MOVEMENT:
++		return pos
++	var flat := Vector2(pos.x - anchor.x, pos.z - anchor.z)
++	if flat.length() <= MOVEMENT_RADIUS:
++		return pos
++	flat = flat.normalized() * MOVEMENT_RADIUS
++	return Vector3(anchor.x + flat.x, pos.y, anchor.z + flat.y)
+diff --git a/Levels/Glass Room/Scripts/glass_room_modifier.gd.uid b/Levels/Glass Room/Scripts/glass_room_modifier.gd.uid
+new file mode 100644
+index 0000000..413f6fd
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_modifier.gd.uid	
+@@ -0,0 +1 @@
++uid://okts2l4ewcov
+diff --git a/Levels/Glass Room/Scripts/glass_room_net.gd b/Levels/Glass Room/Scripts/glass_room_net.gd
+index c76b4ae..cb67f8e 100644
+--- a/Levels/Glass Room/Scripts/glass_room_net.gd	
++++ b/Levels/Glass Room/Scripts/glass_room_net.gd	
+@@ -43,10 +43,33 @@ var _pose_timer := 0.0
+ var _last_sent := PackedByteArray()
+ var _typing := false
+ 
++const FADE_OUT := 0.35       # seconds to black before a player is moved between the rooms
++const FADE_IN := 0.5
++const TICK_SECONDS := 10     # the clock ticks this many seconds before the end of the performance
++
++var modifier := GlassRoomModifier.NONE      # this round's handicap (public)
++
++var _scores: Dictionary = {}
++var _log_lines: Array[String] = []
++var _state_total := 1.0
++var _last_tick := -1
++var _pending_teleport := false
++var _pending_transform := Transform3D.IDENTITY
++var _fade_tween: Tween
++var _sfx: GlassRoomSfx
++var _fade: ColorRect
++var _bar: ProgressBar
++var _bar_fill: StyleBoxFlat
++
+ var _status: Label
++var _role: Label
++var _mod_label: Label
+ var _card: Label
+ var _center: Label
+ var _feedback: Label
++var _help: Label
++var _log: Label
++var _board: Label
+ var _guess_row: HBoxContainer
+ var _guess_edit: LineEdit
+ var _back_button: Button
+@@ -59,6 +82,8 @@ func _ready() -> void:
+ 	if mannequin != null:
+ 		mannequin.queue_free()   # a real performer takes its place
+ 	_build_ui()
++	_sfx = GlassRoomSfx.new()
++	add_child(_sfx)
+ 	NetPlayers.players_ready.connect(_on_players_ready, CONNECT_ONE_SHOT)
+ 
+ 
+@@ -87,6 +112,8 @@ func _process(delta: float) -> void:
+ 		match_node.advance(delta)
+ 	time_left = maxf(0.0, time_left - delta)
+ 	_update_ui()
++	_tick_sounds()
++	_hold_performer_in_place()
+ 	if performer == multiplayer.get_unique_id() and _gesture_input != null and _gesture_input.enabled:
+ 		_pose_timer += delta
+ 		if _pose_timer >= POSE_INTERVAL:
+@@ -135,30 +162,45 @@ func _handle(kind: String, data: Dictionary) -> void:
+ 		"guess_result":
+ 			guesses_left = int(data.get("left", guesses_left))
+ 			_feedback.text = "%s   (%d LEFT)" % [RESULT_TEXT.get(int(data["result"]), "?"), guesses_left]
++			match int(data["result"]):
++				GuessBook.Result.CORRECT: _sfx.play("correct")
++				GuessBook.Result.WRONG: _sfx.play("wrong")
++				_: _sfx.play("reject")
+ 		"guess_ticker":
+ 			if data.has("text"):
+-				_feedback.text = "%s GUESSED \"%s\"  %s" % [_name(int(data["peer"])), str(data["text"]).to_upper(), "✔" if bool(data["correct"]) else "✘"]
++				_add_log("%s:  \"%s\"  %s" % [_name(int(data["peer"])), str(data["text"]).to_upper(), "✔" if bool(data["correct"]) else "✘"])
+ 			else:
+-				_feedback.text = "GUESSES SO FAR: %d" % int(data["count"])
++				_add_log("GUESSES SO FAR: %d" % int(data["count"]), true)
+ 		"observer_solved":
+ 			_flash("%s GOT IT" % _name(int(data["peer"])))
++			if int(data["peer"]) != multiplayer.get_unique_id():
++				_sfx.play("solved")
+ 		"box_locking":
+ 			_flash("GUESSING CLOSES SOON")
++			_sfx.play("lock")
+ 		"idle_nudge":
+ 			_flash("MOVE! SHOW THEM SOMETHING")
++			_sfx.play("nudge")
+ 		"reveal":
+ 			_center.text = "THE ANSWER WAS\n%s" % str(data["secret"]).to_upper()
+ 			_center.visible = true
++			_sfx.play("reveal")
+ 		"scores":
++			_scores = (data["total"] as Dictionary).duplicate()
++			_refresh_board()
+ 			_center.text = _scores_text("SCORES", data["total"])
+ 			_center.visible = true
++			_sfx.play("score")
+ 		"round_aborted":
+ 			_flash("ROUND CANCELLED")
++			_sfx.play("cancel")
+ 		"player_left":
+ 			_flash("%s LEFT" % _name(int(data["peer"])))
+ 		"match_summary":
+ 			_center.text = _scores_text("FINAL SCORES", data["total"])
+ 			_center.visible = true
++			_sfx.play("win")
++			_fade.color.a = 0.0
+ 			if Campaign.active:
+ 				var gained := int(data["total"].get(multiplayer.get_unique_id(), 0)) * Campaign.GLASS_ROOM_POINT_VALUE
+ 				_center.text += "\n\nYOU GAIN %d POINTS" % gained
+@@ -172,30 +214,43 @@ func _handle(kind: String, data: Dictionary) -> void:
+ 
+ 
+ func _on_round_state(data: Dictionary) -> void:
++	var previous := state
+ 	state = int(data["state"])
+ 	performer = int(data["performer"])
+ 	round_number = int(data["round"])
+ 	category = str(data["category"])
++	modifier = str(data.get("modifier", GlassRoomModifier.NONE))
+ 	time_left = float(data["time_left"])
++	_state_total = maxf(time_left, 0.01)
++	_last_tick = -1
+ 	if state == S.ROUND_SETUP:
+ 		guesses_left = -1
+ 		_feedback.text = ""
+ 		_center.visible = false
++		_log_lines.clear()
++		_log.text = ""
++		_sfx.play("round")
++		_refresh_board()
++		if modifier != GlassRoomModifier.NONE:
++			_flash("HANDICAP: %s" % GlassRoomModifier.label(modifier))
++	if state == S.PERFORMANCE and previous != S.PERFORMANCE:
++		_sfx.play("go")
+ 	if state != S.REVEAL and state != S.SCORING:
+ 		_center.visible = false
+ 	var me := multiplayer.get_unique_id()
+ 	match state:
+ 		S.TRANSIT_OUT:
+ 			if performer == me:
+-				_teleport(env.performer_spawn)
++				_travel(env.performer_spawn)
+ 				_enable_gestures(true)
++				GlassRoomModifier.apply(_gesture_input, modifier)
+ 			else:
+-				_teleport(_my_observer_spot())
++				_travel(_my_observer_spot())
+ 		S.TRANSIT_BACK, S.NEXT_PERFORMER, S.MATCH_SUMMARY:
+ 			# The performer walks back (also when the round was cancelled).
+ 			if _gesture_input != null and _gesture_input.enabled:
+ 				_enable_gestures(false)
+-				_teleport(_my_observer_spot())
++				_travel(_my_observer_spot())
+ 			if state != S.TRANSIT_BACK:
+ 				secret_text = ""
+ 
+@@ -206,6 +261,23 @@ func _my_observer_spot() -> Transform3D:
+ 	return spots[slot % spots.size()]
+ 
+ 
++## Fade to black, move the player, fade back in. A second move that starts before the first one landed finishes the first.
++func _travel(t: Transform3D) -> void:
++	if _fade_tween != null and _fade_tween.is_valid():
++		_fade_tween.kill()
++		if _pending_teleport:
++			_teleport(_pending_transform)
++			_pending_teleport = false
++	_pending_transform = t
++	_pending_teleport = true
++	_fade_tween = create_tween()
++	_fade_tween.tween_property(_fade, "color:a", 1.0, FADE_OUT)
++	_fade_tween.tween_callback(func() -> void:
++		_teleport(_pending_transform)
++		_pending_teleport = false)
++	_fade_tween.tween_property(_fade, "color:a", 0.0, FADE_IN)
++
++
+ func _teleport(t: Transform3D) -> void:
+ 	var p := NetPlayers.local_player()
+ 	if p == null:
+@@ -230,12 +302,13 @@ func _enable_gestures(on: bool) -> void:
+ 		add_child(_gesture_input)
+ 	_gesture_input.enabled = on
+ 	if not on:
++		GlassRoomModifier.apply(_gesture_input, GlassRoomModifier.NONE)
+ 		_gesture_input.reset_all()
+ 		_gestures.set_target_pose(GesturePose.new())
+ 
+ 
+ func _send_pose() -> void:
+-	var bytes := _gesture_input.pose.pack()
++	var bytes := _gesture_input.output_pose().pack()
+ 	if bytes == _last_sent:
+ 		return
+ 	_last_sent = bytes
+@@ -278,13 +351,76 @@ func _build_ui() -> void:
+ 	var layer := CanvasLayer.new()
+ 	layer.layer = 8
+ 	add_child(layer)
+-	_status = _label(layer, 18, Control.PRESET_CENTER_TOP, 16)
+-	_card = _label(layer, 26, Control.PRESET_CENTER_TOP, 60)
+-	_card.add_theme_color_override("font_color", Color(1.0, 0.82, 0.35))
++
++	# one column at the top: clock, timer bar, role, handicap, secret card (hidden labels take no room)
++	var top := VBoxContainer.new()
++	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
++	top.offset_top = 12.0
++	top.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	top.add_theme_constant_override("separation", 6)
++	layer.add_child(top)
++	_status = _column_label(top, 18, Color(1, 1, 1))
++	_bar = ProgressBar.new()
++	_bar.show_percentage = false
++	_bar.max_value = 100.0
++	_bar.custom_minimum_size = Vector2(420, 10)
++	_bar.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
++	_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	var bar_bg := StyleBoxFlat.new()
++	bar_bg.bg_color = Color(0, 0, 0, 0.55)
++	_bar_fill = StyleBoxFlat.new()
++	_bar_fill.bg_color = Color(0.35, 0.75, 1.0)
++	_bar.add_theme_stylebox_override("background", bar_bg)
++	_bar.add_theme_stylebox_override("fill", _bar_fill)
++	top.add_child(_bar)
++	_role = _column_label(top, 22, Color(0.8, 0.9, 1.0))
++	_mod_label = _column_label(top, 22, Color(1.0, 0.55, 0.2))
++	_card = _column_label(top, 30, Color(1.0, 0.82, 0.35))
++
+ 	_center = _label(layer, 40, Control.PRESET_CENTER, 0)
+ 	_center.visible = false
+ 	_feedback = _label(layer, 20, Control.PRESET_CENTER_BOTTOM, -150)
+ 
++	# the performer's controls, bottom centre
++	_help = _label(layer, 14, Control.PRESET_CENTER_BOTTOM, -120)
++	_help.text = GestureInput.help_text()
++	_help.add_theme_color_override("font_color", Color(0.85, 0.88, 0.95, 0.85))
++
++	# the performer's guess log, left
++	_log = Label.new()
++	_log.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	_log.anchor_right = 0.4
++	_log.anchor_top = 0.3
++	_log.anchor_bottom = 0.7
++	_log.offset_left = 16.0
++	_log.add_theme_font_size_override("font_size", 18)
++	_log.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
++	_log.add_theme_constant_override("outline_size", 6)
++	layer.add_child(_log)
++
++	# live scores, top right
++	_board = Label.new()
++	_board.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	_board.anchor_left = 0.72
++	_board.anchor_right = 1.0
++	_board.offset_top = 12.0
++	_board.offset_right = -16.0
++	_board.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
++	_board.add_theme_font_size_override("font_size", 16)
++	_board.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
++	_board.add_theme_constant_override("outline_size", 6)
++	layer.add_child(_board)
++
++	# black overlay for the walk between the rooms (above everything)
++	var fade_layer := CanvasLayer.new()
++	fade_layer.layer = 20
++	add_child(fade_layer)
++	_fade = ColorRect.new()
++	_fade.color = Color(0, 0, 0, 0)
++	_fade.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	_fade.set_anchors_preset(Control.PRESET_FULL_RECT)
++	fade_layer.add_child(_fade)
++
+ 	_guess_row = HBoxContainer.new()
+ 	_guess_row.visible = false
+ 	_guess_row.set_anchors_and_offsets_preset(Control.PRESET_CENTER_BOTTOM, Control.PRESET_MODE_MINSIZE)
+@@ -307,6 +443,18 @@ func _build_ui() -> void:
+ 	layer.add_child(_back_button)
+ 
+ 
++func _column_label(parent: Node, size: int, color: Color) -> Label:
++	var l := Label.new()
++	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
++	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
++	l.add_theme_font_size_override("font_size", size)
++	l.add_theme_color_override("font_color", color)
++	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
++	l.add_theme_constant_override("outline_size", 8)
++	parent.add_child(l)
++	return l
++
++
+ func _label(parent: Node, size: int, preset: int, y: float) -> Label:
+ 	var l := Label.new()
+ 	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+@@ -327,18 +475,91 @@ func _label(parent: Node, size: int, preset: int, y: float) -> Label:
+ func _update_ui() -> void:
+ 	var me := multiplayer.get_unique_id()
+ 	var names := ["LOADING", "GET READY", "WALKING TO THE ROOMS", "PREPARE", "PERFORMING", "TIME'S UP", "REVEAL", "SCORING", "WALKING BACK", "NEXT PERFORMER", "MATCH OVER"]
++	var is_performer := performer == me
++	var in_round := state >= S.ROUND_SETUP and state <= S.CLOSED and performer != -1
+ 	if state >= 0:
+ 		_status.text = "ROUND %d   ·   %s   ·   %d" % [round_number, names[state], int(ceil(time_left))]
+-		if category != "" and performer != me:
++		if category != "" and not is_performer:
+ 			_status.text += "   ·   CATEGORY: %s" % category.to_upper()
+-	var is_performer := performer == me
++
++	var timed := state in [S.TRANSIT_OUT, S.PREPARATION, S.PERFORMANCE, S.CLOSED, S.REVEAL, S.SCORING, S.TRANSIT_BACK]
++	_bar.visible = timed
++	_bar.value = clampf(time_left / _state_total, 0.0, 1.0) * 100.0
++	var hurry := state == S.PERFORMANCE and time_left <= float(TICK_SECONDS)
++	_bar_fill.bg_color = Color(1.0, 0.35, 0.3) if hurry else Color(0.35, 0.75, 1.0)
++
++	_role.visible = in_round
++	if is_performer:
++		_role.text = "YOU ARE THE PERFORMER   ·   ACT IT OUT, NO TALKING, NO WRITING"
++		_role.add_theme_color_override("font_color", Color(1.0, 0.82, 0.35))
++	else:
++		_role.text = "YOU ARE AN OBSERVER   ·   WATCH, TALK AND GUESS"
++		_role.add_theme_color_override("font_color", Color(0.8, 0.9, 1.0))
++	_mod_label.visible = in_round and modifier != GlassRoomModifier.NONE
++	_mod_label.text = "HANDICAP: %s   (%s)" % [GlassRoomModifier.label(modifier), GlassRoomModifier.description(modifier).trim_suffix(".").to_lower()]
++
+ 	_card.visible = is_performer and secret_text != "" and state >= S.ROUND_SETUP and state <= S.CLOSED
+-	_card.text = "ACT OUT:  %s\n(%s)" % [secret_text.to_upper(), "YOU ARE THE PERFORMER"]
++	_card.text = "ACT OUT:  %s" % secret_text.to_upper()
++	_help.visible = is_performer and state >= S.TRANSIT_OUT and state <= S.CLOSED
++	_log.visible = is_performer and state >= S.PERFORMANCE and state <= S.CLOSED
++	_board.visible = state >= S.ROUND_SETUP and state != S.MATCH_SUMMARY
+ 	_guess_row.visible = not is_performer and (state == S.PERFORMANCE or state == S.CLOSED) and performer != -1
+ 	if not _guess_row.visible and _typing:
+ 		_stop_typing()
+ 
+ 
++## The clock ticks in the last seconds of the performance (and counts the performer in).
++func _tick_sounds() -> void:
++	if state != S.PERFORMANCE and state != S.PREPARATION:
++		_last_tick = -1
++		return
++	var limit := TICK_SECONDS if state == S.PERFORMANCE else 3
++	var sec := int(ceil(time_left))
++	if sec > limit or sec <= 0 or sec == _last_tick:
++		return
++	_last_tick = sec
++	_sfx.play("tick_hurry" if sec <= 3 else "tick")
++
++
++## LIMITED_MOVEMENT: the performer cannot leave a small circle round the spawn point. Only applied once they are
++## standing in the performer room (during the fade they are still elsewhere).
++func _hold_performer_in_place() -> void:
++	if modifier != GlassRoomModifier.LIMITED_MOVEMENT or performer != multiplayer.get_unique_id():
++		return
++	if _gesture_input == null or not _gesture_input.enabled or state < S.TRANSIT_OUT or state > S.CLOSED:
++		return
++	var p := NetPlayers.local_player()
++	if p == null:
++		return
++	var anchor := env.performer_spawn.origin
++	var here := p.global_position
++	if Vector2(here.x - anchor.x, here.z - anchor.z).length() > 3.0:
++		return   # still on the way (or not arrived yet)
++	var held := GlassRoomModifier.clamp_position(modifier, anchor, here)
++	if held != here:
++		p.global_position = held
++		p.velocity.x = 0.0
++		p.velocity.z = 0.0
++
++
++func _add_log(line: String, replace_last := false) -> void:
++	if replace_last and not _log_lines.is_empty():
++		_log_lines[_log_lines.size() - 1] = line
++	else:
++		_log_lines.append(line)
++	while _log_lines.size() > 8:
++		_log_lines.pop_front()
++	_log.text = "GUESSES\n" + "\n".join(_log_lines)
++
++
++func _refresh_board() -> void:
++	var totals := _scores.duplicate()
++	for id in NetPlayers.names:
++		if not totals.has(id):
++			totals[id] = 0
++	_board.text = _scores_text("SCORES", totals)
++
++
+ func _unhandled_input(event: InputEvent) -> void:
+ 	if event is InputEventKey and event.pressed and not event.echo:
+ 		if event.keycode == KEY_ENTER and _guess_row.visible and not _typing:
+diff --git a/Levels/Glass Room/Scripts/glass_room_sfx.gd b/Levels/Glass Room/Scripts/glass_room_sfx.gd
+new file mode 100644
+index 0000000..b233bde
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_sfx.gd	
+@@ -0,0 +1,39 @@
++class_name GlassRoomSfx
++extends Sfx
++## The Glass Room's sounds, synthesised like the Balance Scale's (no audio files in the project; replace with real
++## samples later by changing `_stream`). Unknown names fall through to the shared `Sfx` set.
++##
++##   tick / tick_hurry   last 10 s of a performance (hurry: last 3 s), and the 3 s before it starts
++##   go                  the performance starts
++##   round               a new round is announced
++##   correct / wrong     your own guess        reject: the guess was not accepted (closed, no guesses left, ...)
++##   solved              somebody else got it   lock: guessing closes soon   nudge: the performer is standing still
++##   reveal / score      the answer / the points   cancel: round cancelled   win: match over
++
++const EFFECTS: Array[String] = ["tick", "tick_hurry", "go", "round", "correct", "wrong", "reject", "solved", "lock", "nudge", "reveal", "score", "cancel", "win"]
++
++
++func _stream(effect: String) -> AudioStreamWAV:
++	if _cache.has(effect):
++		return _cache[effect]
++	var notes: Array = []
++	match effect:
++		"tick":       notes = [[900.0, 0.03, 0.30, "square", 1.0]]
++		"tick_hurry": notes = [[1300.0, 0.05, 0.45, "square", 1.0]]
++		"go":         notes = [[523.0, 0.08, 0.5, "sine", 1.0], [784.0, 0.20, 0.5, "sine", 1.0]]
++		"round":      notes = [[392.0, 0.10, 0.5, "sine", 1.0], [494.0, 0.10, 0.5, "sine", 1.0], [587.0, 0.20, 0.5, "sine", 1.0]]
++		"correct":    notes = [[784.0, 0.08, 0.55, "sine", 1.0], [1175.0, 0.24, 0.55, "sine", 1.0]]
++		"wrong":      notes = [[247.0, 0.16, 0.5, "square", 0.8]]
++		"reject":     notes = [[330.0, 0.05, 0.35, "square", 1.0], [330.0, 0.05, 0.35, "square", 1.0]]
++		"solved":     notes = [[660.0, 0.06, 0.4, "sine", 1.0], [880.0, 0.12, 0.4, "sine", 1.0]]
++		"lock":       notes = [[880.0, 0.06, 0.5, "sine", 1.0], [1320.0, 0.10, 0.5, "sine", 1.0]]
++		"nudge":      notes = [[440.0, 0.10, 0.45, "sine", 1.0], [440.0, 0.10, 0.45, "sine", 1.0]]
++		"reveal":     notes = [[196.0, 0.40, 0.6, "sine", 1.0], [294.0, 0.40, 0.45, "sine", 1.0], [392.0, 0.50, 0.4, "sine", 1.0]]
++		"score":      notes = [[523.0, 0.07, 0.45, "sine", 1.0], [659.0, 0.07, 0.45, "sine", 1.0], [784.0, 0.14, 0.45, "sine", 1.0]]
++		"cancel":     notes = [[392.0, 0.15, 0.45, "saw", 0.7], [262.0, 0.30, 0.45, "saw", 0.7]]
++		"win":        notes = [[523.0, 0.10, 0.5, "sine", 1.0], [659.0, 0.10, 0.5, "sine", 1.0], [784.0, 0.10, 0.5, "sine", 1.0], [1046.0, 0.40, 0.5, "sine", 1.0]]
++		_:
++			return super._stream(effect)
++	var wav := _synth(notes)
++	_cache[effect] = wav
++	return wav
+diff --git a/Levels/Glass Room/Scripts/glass_room_sfx.gd.uid b/Levels/Glass Room/Scripts/glass_room_sfx.gd.uid
+new file mode 100644
+index 0000000..9e4da9f
+--- /dev/null
++++ b/Levels/Glass Room/Scripts/glass_room_sfx.gd.uid	
+@@ -0,0 +1 @@
++uid://gnc5jxv1lunm
+diff --git a/tests/glass_room_match_test.gd b/tests/glass_room_match_test.gd
+index 1cbea6f..469892f 100644
+--- a/tests/glass_room_match_test.gd
++++ b/tests/glass_room_match_test.gd
+@@ -164,7 +164,7 @@ func _test_no_secret_leak() -> void:
+ 			assigned_to_performer = assigned_to_performer and m.performed[r - 1] == secrets_by_round[r][0]
+ 		_check(leaks.is_empty() and assigned_to_performer and secrets_by_round.size() == 4, "seed %d: secret only to the performer; never in a public or observer message before REVEAL %s" % [seed_value, leaks])
+ 	var pub := _match([1, 2]).call("_public_state") as Dictionary
+-	_check(pub.keys().all(func(k): return k in ["state", "round", "performer", "category", "difficulty", "time_left"]), "round_state has only the documented, secret-free fields")
++	_check(pub.keys().all(func(k): return k in ["state", "round", "performer", "category", "difficulty", "modifier", "time_left"]), "round_state has only the documented, secret-free fields")
+ 
+ 
+ ## Does a message contain the secret, its length, or the guesser's own words? (Guess results carry only a result code.)
+diff --git a/tests/glass_room_modifier_test.gd b/tests/glass_room_modifier_test.gd
+new file mode 100644
+index 0000000..8e84b95
+--- /dev/null
++++ b/tests/glass_room_modifier_test.gd
+@@ -0,0 +1,203 @@
++extends SceneTree
++## Round modifiers (DESIGN.md section 11): the roll, the performer-side handicaps (tied arm, slow motion, staying on the
++## spot) and their place in the match: public, independent of the secret, no effect on scoring.
++## Run with: godot --headless --path . --script res://tests/glass_room_modifier_test.gd
++
++const S := GlassRoomMatch.State
++const M := preload("res://Levels/Glass Room/Scripts/glass_room_modifier.gd")
++
++var passed := 0
++var failed := 0
++
++
++func _init() -> void:
++	call_deferred("_run")
++
++
++func _run() -> void:
++	_test_roll()
++	_test_clamp()
++	_test_tied_arm()
++	_test_slow_motion()
++	_test_in_match()
++	print("\nglass_room_modifier_test: %d passed, %d failed" % [passed, failed])
++	quit(1 if failed > 0 else 0)
++
++
++func _test_roll() -> void:
++	var rng := RandomNumberGenerator.new()
++	rng.seed = 5
++	var none := 0
++	var counts := {}
++	for i in 4000:
++		var id := M.roll(rng, 0.3)
++		if id == M.NONE:
++			none += 1
++		else:
++			counts[id] = int(counts.get(id, 0)) + 1
++	_check(none > 2600 and none < 2900, "chance 0.3: about 70%% of 4000 rounds have no modifier (%d)" % none)
++	_check(counts.size() == 4 and counts.values().all(func(c): return c > 200), "all four modifiers come up %s" % [counts])
++	_check(M.ALL.all(func(id): return M.is_valid(id) and M.label(id) != "" and M.description(id) != ""), "every modifier has a label and a description")
++	_check(M.is_valid(M.NONE) and not M.is_valid("bogus"), "ids are validated")
++
++	rng.seed = 9
++	_check(range(500).all(func(i): return M.roll(rng, 0.0) == M.NONE), "chance 0 never rolls a modifier")
++	_check(range(500).all(func(i): return M.roll(rng, 1.0) != M.NONE), "chance 1 always rolls one")
++	var only: Array[String] = [M.SLOW_MOTION]
++	_check(range(100).all(func(i): return M.roll(rng, 1.0, only) == M.SLOW_MOTION), "the allowed list is respected")
++	var nothing_allowed: Array[String] = ["bogus"]
++	_check(M.roll(rng, 1.0, nothing_allowed) == M.NONE, "an allowed list with no valid id rolls nothing")
++
++	var a := RandomNumberGenerator.new()
++	var b := RandomNumberGenerator.new()
++	a.seed = 77
++	b.seed = 77
++	var same := true
++	for i in 50:
++		same = same and M.roll(a, 0.5) == M.roll(b, 0.5)
++	_check(same, "same seed, same rolls")
++	a.seed = 3
++	b.seed = 3
++	for i in 20:
++		M.roll(a, 0.0)
++		M.roll(b, 1.0)
++	_check(a.randi() == b.randi(), "a roll always uses the same number of random numbers, whatever the chance")
++
++
++func _test_clamp() -> void:
++	var anchor := Vector3(1, 0, 2)
++	_check(M.clamp_position(M.LIMITED_MOVEMENT, anchor, Vector3(1.3, 0.9, 2.0)).is_equal_approx(Vector3(1.3, 0.9, 2.0)), "inside the circle nothing changes")
++	var out := M.clamp_position(M.LIMITED_MOVEMENT, anchor, Vector3(3.0, 0.9, 2.0))
++	_check(out.is_equal_approx(Vector3(1.0 + M.MOVEMENT_RADIUS, 0.9, 2.0)), "outside: pulled back to the circle's edge, height kept %s" % out)
++	var diag := M.clamp_position(M.LIMITED_MOVEMENT, anchor, Vector3(4.0, 0.0, 6.0))
++	_check(absf(Vector2(diag.x - anchor.x, diag.z - anchor.z).length() - M.MOVEMENT_RADIUS) < 0.001, "any direction ends on the circle")
++	_check(M.clamp_position(M.SLOW_MOTION, anchor, Vector3(9, 0, 9)) == Vector3(9, 0, 9), "other modifiers do not restrict walking")
++
++
++func _test_tied_arm() -> void:
++	var input := GestureInput.new()
++	M.apply(input, M.ONE_HANDED_LEFT)
++	input.raise_arm(GesturePose.LEFT)
++	_check(not input.pose.arm_active[GesturePose.LEFT], "a tied arm cannot be raised")
++	input.move_hand(GesturePose.LEFT, Vector2(80, -80))
++	input.push_hand_depth(GesturePose.LEFT, 0.2)
++	_check((input.pose.arm_target[GesturePose.LEFT] as Vector3).is_equal_approx(GesturePose.ARM_DOWN) and not input.pose.arm_active[GesturePose.LEFT], "moving the tied hand does nothing")
++	input.set_hand_preset(GesturePose.Hand.FIST, GesturePose.LEFT)
++	input.roll_wrist(40.0, GesturePose.LEFT)
++	_check(input.pose.hand[GesturePose.LEFT] == GesturePose.Hand.RELAXED and is_zero_approx(input.pose.hand_roll[GesturePose.LEFT]), "the tied hand cannot change shape or roll")
++	input.apply_library("hands_up")
++	_check(not input.pose.arm_active[GesturePose.LEFT] and input.pose.arm_active[GesturePose.RIGHT], "a library pose cannot raise the tied arm, the free arm still goes up")
++	input.move_hand(GesturePose.RIGHT, Vector2(10, 0))
++	_check(input.pose.arm_active[GesturePose.RIGHT], "the other arm works normally")
++	_check(input.output_pose().pack().size() == GesturePose.PACKED_SIZE and not input.output_pose().arm_active[GesturePose.LEFT], "what is sent shows the tied arm down")
++	M.apply(input, M.NONE)
++	input.raise_arm(GesturePose.LEFT)
++	_check(input.pose.arm_active[GesturePose.LEFT], "lifting the modifier frees the arm")
++	var r := GestureInput.new()
++	M.apply(r, M.ONE_HANDED_RIGHT)
++	r.set_hand_preset(GesturePose.Hand.POINT, GesturePose.RIGHT)
++	r.raise_arm(GesturePose.RIGHT)
++	_check(not r.pose.arm_active[GesturePose.RIGHT] and r.active_side == GesturePose.LEFT, "right arm tied: the left becomes the active hand")
++	input.free()
++	r.free()
++
++
++func _test_slow_motion() -> void:
++	var input := GestureInput.new()
++	input.raise_arm(GesturePose.RIGHT)
++	input.pose.arm_target[GesturePose.RIGHT] = Vector3(0.2, 0.2, 0.3)
++	_check(input.call("_step_output", 1.0 / 60.0) == input.pose, "normally the player's own pose is used as it is")
++	M.apply(input, M.SLOW_MOTION)
++	input.pose.arm_target[GesturePose.RIGHT] = Vector3(-0.2, -0.1, 0.1)
++	input.pose.head_yaw = 60.0
++	input.pose.torso_lean = 40.0
++	input.pose.hand[GesturePose.RIGHT] = GesturePose.Hand.FIST
++	var prev: Vector3 = input.output_pose().arm_target[GesturePose.RIGHT]
++	var start := prev
++	var biggest := 0.0
++	for i in 60:
++		var out: GesturePose = input.call("_step_output", 1.0 / 60.0)
++		var now: Vector3 = out.arm_target[GesturePose.RIGHT]
++		biggest = maxf(biggest, now.distance_to(prev))
++		prev = now
++	var travelled := prev.distance_to(start)
++	_check(biggest <= GestureInput.SLOW_HAND_SPEED / 60.0 + 0.0001, "slow motion: the hand never moves more than %.1f mm per frame (%.2f)" % [GestureInput.SLOW_HAND_SPEED / 60.0 * 1000.0, biggest * 1000.0])
++	_check(absf(travelled - GestureInput.SLOW_HAND_SPEED) < 0.005, "one second of slow motion moves the hand %.2f m (%.3f)" % [GestureInput.SLOW_HAND_SPEED, travelled])
++	var o := input.output_pose()
++	_check(absf(o.head_yaw - GestureInput.SLOW_ANGLE_SPEED) < 0.5 and absf(o.torso_lean - GestureInput.SLOW_ANGLE_SPEED) < 0.5, "head and body turn slowly too (%.1f / %.1f degrees after 1 s)" % [o.head_yaw, o.torso_lean])
++	_check(o.hand[GesturePose.RIGHT] == GesturePose.Hand.FIST, "a hand shape is not slowed down")
++	_check(input.pose.head_yaw == 60.0 and input.pose.arm_target[GesturePose.RIGHT] == Vector3(-0.2, -0.1, 0.1), "the player's own wish is kept; only the output is limited")
++	for i in 200:
++		input.call("_step_output", 1.0 / 60.0)
++	_check((input.output_pose().arm_target[GesturePose.RIGHT] as Vector3).is_equal_approx(Vector3(-0.2, -0.1, 0.1)) and is_equal_approx(input.output_pose().head_yaw, 60.0), "given time, the limited pose arrives")
++	_check(input.output_pose().pack().size() == GesturePose.PACKED_SIZE and GesturePose.unpack(input.output_pose().pack()) != null, "the slowed pose still packs for the network")
++	M.apply(input, M.NONE)
++	_check(input.output_pose() == input.pose and not input.slow_motion, "lifting slow motion gives the real pose back")
++	input.free()
++
++
++func _cfg(chance: float) -> GlassRoomConfig:
++	var c := (load("res://Levels/Glass Room/Data/glass_room_config.tres") as GlassRoomConfig).duplicate() as GlassRoomConfig
++	c.modifier_chance = chance
++	return c
++
++
++func _play(chance: float, seed_value: int, allowed: Array[String] = []) -> Dictionary:
++	var cfg := _cfg(chance)
++	cfg.modifiers = allowed
++	var m := GlassRoomMatch.new(cfg, GlassSecretLibrary.load_default(), [1, 2, 3, 4], seed_value)
++	var info := {"states": [], "secrets": [], "match": m}
++	m.message.connect(func(t, k, d):
++		if k == "round_state":
++			info.states.append([d.round, d.state, d.modifier])
++		elif k == "secret_assigned":
++			info.secrets.append(d.secret))
++	for p in [1, 2, 3, 4]:
++		m.set_ready(p)
++	var bots := [GlassRoomBot.new(1, 0.4, seed_value), GlassRoomBot.new(2, 0.4, seed_value), GlassRoomBot.new(3, 0.4, seed_value), GlassRoomBot.new(4, 0.4, seed_value)]
++	var t := 0.0
++	while m.state != S.MATCH_SUMMARY and t < 3000.0:
++		for b in bots:
++			b.update(m)
++		m.advance(0.1)
++		t += 0.1
++	return info
++
++
++func _test_in_match() -> void:
++	var all := _play(1.0, 11)
++	var constant_in_round := true
++	var per_round := {}
++	for e in all.states:
++		if e[1] >= S.ROUND_SETUP and e[1] <= S.TRANSIT_BACK:
++			if per_round.has(e[0]) and per_round[e[0]] != e[2]:
++				constant_in_round = false
++			per_round[e[0]] = e[2]
++	_check(per_round.size() == 4 and per_round.values().all(func(id): return M.ALL.has(id)), "chance 1: all 4 rounds got a valid modifier %s" % [per_round])
++	_check(constant_in_round, "a round's modifier is the same in every state message of that round")
++	var none := _play(0.0, 11)
++	_check(none.states.all(func(e): return e[2] == ""), "chance 0: round_state always says no modifier")
++	_check(all.secrets == none.secrets, "the secrets of a seed do not depend on the modifier chance (separate generator)")
++	_check(all.match.scores == none.match.scores, "modifiers never change the points")
++	var only: Array[String] = [M.LIMITED_MOVEMENT]
++	var limited := _play(1.0, 4, only)
++	_check(limited.states.all(func(e): return e[2] == "" or e[2] == M.LIMITED_MOVEMENT), "config.modifiers narrows the choice")
++
++	# the performer leaves: the cancelled round carries no modifier into the next state message
++	var m := GlassRoomMatch.new(_cfg(1.0), GlassSecretLibrary.load_default(), [1, 2, 3], 2)
++	for p in [1, 2, 3]:
++		m.set_ready(p)
++	while m.state != S.PERFORMANCE:
++		m.advance(0.1)
++	_check(m.modifier != "", "a modifier is active during the round")
++	m.player_left(m.performer)
++	_check(m.modifier == "" and (m.call("_public_state") as Dictionary).modifier == "", "an aborted round has no modifier left over")
++
++
++func _check(ok: bool, what: String) -> void:
++	if ok:
++		passed += 1
++		print("  ok   ", what)
++	else:
++		failed += 1
++		print("  FAIL ", what)
+diff --git a/tests/glass_room_modifier_test.gd.uid b/tests/glass_room_modifier_test.gd.uid
+new file mode 100644
+index 0000000..1178fc2
+--- /dev/null
++++ b/tests/glass_room_modifier_test.gd.uid
+@@ -0,0 +1 @@
++uid://qugug0co0scu
+diff --git a/tests/glass_room_net_test.gd b/tests/glass_room_net_test.gd
+new file mode 100644
+index 0000000..e8a3e38
+--- /dev/null
++++ b/tests/glass_room_net_test.gd
+@@ -0,0 +1,169 @@
++extends Node
++## The Glass Room's client side without a network: HUD (role, handicap, timer bar, secret card, guess log, scores),
++## the clock ticks, every sound, and the fade between the rooms. Messages are fed to the same handler the RPC calls.
++## It needs the project's autoloads (NetPlayers), so it runs as a scene:
++## Run with: godot --headless --path . res://tests/glass_room_net_test.tscn
++
++const S := GlassRoomMatch.State
++
++var passed := 0
++var failed := 0
++var net: GlassRoomNet
++
++
++func _ready() -> void:
++	call_deferred("_run")
++
++
++func _run() -> void:
++	var scene := (load("res://Levels/Glass Room/Scenes/glass_room.tscn") as PackedScene).instantiate() as GlassRoomEnvironment
++	scene.spawn_preview_player = false
++	get_tree().root.add_child(scene)
++	await get_tree().physics_frame
++	net = GlassRoomNet.new()
++	net.name = "GlassRoomNet"
++	scene.add_child(net)
++	await get_tree().process_frame
++
++	_test_sounds()
++	_test_performer_hud()
++	_test_observer_hud()
++	_test_clock_and_bar()
++	_test_log_and_scores()
++	await _test_fade()
++	print("\nglass_room_net_test: %d passed, %d failed" % [passed, failed])
++	get_tree().quit(1 if failed > 0 else 0)
++
++
++func _state(st: int, performer: int, modifier: String, left: float, rnd := 1) -> Dictionary:
++	return {"state": st, "round": rnd, "performer": performer, "category": "object", "difficulty": 1, "modifier": modifier, "time_left": left}
++
++
++func _test_sounds() -> void:
++	var ok := true
++	for e in GlassRoomSfx.EFFECTS:
++		var w: AudioStreamWAV = net._sfx._stream(e)
++		ok = ok and w != null and w.data.size() > 200
++	_check(ok, "all %d Glass Room sounds exist and have audio data" % GlassRoomSfx.EFFECTS.size())
++	_check(net._sfx._stream("lock") != null and net._sfx._stream("zzz_unknown") == null, "unknown names make no sound")
++	_check(net._sfx._stream("tick") == net._sfx._stream("tick"), "sounds are built once and cached")
++	net._sfx.play("correct")
++	_check(net._sfx._players.size() == Sfx.POOL and net._sfx._players.any(func(p): return p.stream != null), "a sound is handed to a player of the pool")
++
++
++func _test_performer_hud() -> void:
++	var me := net.multiplayer.get_unique_id()
++	net._handle("round_state", _state(S.ROUND_SETUP, me, "one_handed_left", 2.0))
++	net._handle("secret_assigned", {"round": 1, "secret": "umbrella"})
++	net._update_ui()
++	_check(net._role.visible and net._role.text.contains("PERFORMER"), "performer: role banner says so")
++	_check(net._mod_label.visible and net._mod_label.text.contains("LEFT ARM TIED"), "the handicap is announced")
++	_check(net._card.visible and net._card.text.contains("UMBRELLA"), "the secret card shows the secret")
++	_check(net.modifier == "one_handed_left" and not net._guess_row.visible, "performer has no guess box")
++	net._handle("round_state", _state(S.TRANSIT_OUT, me, "one_handed_left", 3.0))
++	net._update_ui()
++	_check(net._help.visible and net._help.text.contains("MOUSE"), "the controls help is shown to the performer")
++	net._handle("round_state", _state(S.PERFORMANCE, me, "", 60.0))
++	net._update_ui()
++	_check(not net._mod_label.visible and net._log.visible, "no handicap: no banner; the guess log is shown")
++	net._handle("round_state", _state(S.SCORING, me, "", 4.0))
++	net._update_ui()
++	_check(not net._help.visible and not net._log.visible and not net._card.visible, "after the performance the performer HUD is gone")
++
++
++func _test_observer_hud() -> void:
++	var me := net.multiplayer.get_unique_id()
++	net.secret_text = ""
++	net._handle("round_state", _state(S.ROUND_SETUP, me + 1, "slow_motion", 2.0, 2))
++	net._update_ui()
++	_check(net._role.visible and net._role.text.contains("OBSERVER") and not net._card.visible, "observer: role banner, no secret card")
++	_check(net._mod_label.visible and net._mod_label.text.contains("SLOW MOTION"), "observers are told the handicap too")
++	net._handle("round_state", _state(S.PERFORMANCE, me + 1, "slow_motion", 60.0, 2))
++	net._update_ui()
++	_check(net._guess_row.visible and not net._help.visible and not net._log.visible, "observer: guess box, no performer tools")
++	net._handle("round_state", _state(S.REVEAL, me + 1, "slow_motion", 6.0, 2))
++	net._update_ui()
++	_check(not net._guess_row.visible, "no guessing during the reveal")
++
++
++func _test_clock_and_bar() -> void:
++	var me := net.multiplayer.get_unique_id()
++	net._handle("round_state", _state(S.PERFORMANCE, me + 1, "", 60.0))
++	net._update_ui()
++	_check(is_equal_approx(net._bar.value, 100.0) and net._bar.visible, "timer bar starts full")
++	net.time_left = 30.0
++	net._update_ui()
++	_check(is_equal_approx(net._bar.value, 50.0), "timer bar at half")
++	_check(net._bar_fill.bg_color.r < 0.5, "bar is calm blue early on")
++	net.time_left = 8.0
++	net._update_ui()
++	_check(net._bar_fill.bg_color.r > 0.9, "bar turns red in the last 10 seconds")
++	net._last_tick = -1
++	net.time_left = 20.0
++	net._tick_sounds()
++	_check(net._last_tick == -1, "no tick before the last 10 seconds")
++	net.time_left = 9.4
++	net._tick_sounds()
++	_check(net._last_tick == 10, "first tick at 10")
++	net.time_left = 9.1
++	net._tick_sounds()
++	_check(net._last_tick == 10, "one tick per second")
++	net.time_left = 2.5
++	net._tick_sounds()
++	_check(net._last_tick == 3, "ticks go on to the last seconds")
++	net._handle("round_state", _state(S.PREPARATION, me + 1, "", 10.0))
++	net.time_left = 9.0
++	net._tick_sounds()
++	_check(net._last_tick == -1, "preparation is silent until the last 3 seconds")
++	net.time_left = 2.2
++	net._tick_sounds()
++	_check(net._last_tick == 3, "...then counts the performer in")
++	net._handle("round_state", _state(S.REVEAL, me + 1, "", 6.0))
++	net.time_left = 3.0
++	net._tick_sounds()
++	_check(net._last_tick == -1, "no ticking in other states")
++
++
++func _test_log_and_scores() -> void:
++	var me := net.multiplayer.get_unique_id()
++	net._handle("round_state", _state(S.ROUND_SETUP, me, "", 2.0, 3))
++	net._handle("round_state", _state(S.PERFORMANCE, me, "", 60.0, 3))
++	net._handle("guess_ticker", {"peer": me + 1, "text": "cat", "correct": false})
++	net._handle("guess_ticker", {"peer": me + 2, "text": "dog", "correct": true})
++	_check(net._log.text.contains("\"CAT\"") and net._log.text.contains("\"DOG\"") and net._log.text.contains("✔") and net._log.text.contains("✘"), "the performer's log lists the guesses")
++	net._handle("guess_ticker", {"count": 7})
++	_check(net._log.text.contains("GUESSES SO FAR: 7") and not net._log.text.contains("7\nGUESSES SO FAR: 7"), "count-only feedback replaces the last line")
++	for i in 12:
++		net._handle("guess_ticker", {"peer": me + 1, "text": "g%d" % i, "correct": false})
++	_check(net._log_lines.size() <= 8, "the log keeps the last 8 lines")
++	net._handle("round_state", _state(S.ROUND_SETUP, me, "", 2.0, 4))
++	_check(net._log.text == "", "a new round clears the log")
++	net._handle("scores", {"round": {}, "total": {me: 12, me + 1: 7}})
++	_check(net._board.text.contains("12") and net._board.text.contains("7") and net._center.visible, "scores: board and centre card")
++	net._handle("round_aborted", {"round": 4, "reason": "performer_left"})
++	_check(net._feedback.text.contains("CANCELLED"), "a cancelled round is announced")
++
++
++func _test_fade() -> void:
++	var t := Transform3D(Basis(), Vector3(0, 0, 5))
++	net._travel(t)
++	_check(net._pending_teleport, "the move waits for the screen to go dark")
++	await get_tree().create_timer(0.25).timeout
++	_check(net._fade.color.a > 0.3, "the screen is fading to black (%.2f)" % net._fade.color.a)
++	await get_tree().create_timer(1.2).timeout
++	_check(is_zero_approx(net._fade.color.a) and not net._pending_teleport, "faded back in and the move is done")
++	# a second move before the first has landed finishes the first one
++	net._travel(t)
++	await get_tree().create_timer(0.1).timeout
++	net._travel(t)
++	await get_tree().create_timer(1.4).timeout
++	_check(not net._pending_teleport and is_zero_approx(net._fade.color.a), "two quick moves both complete, the screen ends clear")
++
++
++func _check(ok: bool, what: String) -> void:
++	if ok:
++		passed += 1
++		print("  ok   ", what)
++	else:
++		failed += 1
++		print("  FAIL ", what)
+diff --git a/tests/glass_room_net_test.gd.uid b/tests/glass_room_net_test.gd.uid
+new file mode 100644
+index 0000000..ca1547b
+--- /dev/null
++++ b/tests/glass_room_net_test.gd.uid
+@@ -0,0 +1 @@
++uid://p207jqr0rd10
+diff --git a/tests/glass_room_net_test.tscn b/tests/glass_room_net_test.tscn
+new file mode 100644
+index 0000000..649daaf
+--- /dev/null
++++ b/tests/glass_room_net_test.tscn
+@@ -0,0 +1,6 @@
++[gd_scene format=3]
++
++[ext_resource type="Script" path="res://tests/glass_room_net_test.gd" id="1_test"]
++
++[node name="GlassRoomNetTest" type="Node"]
++script = ExtResource("1_test")
+diff --git a/tests/glass_room_secrecy_test.gd b/tests/glass_room_secrecy_test.gd
+new file mode 100644
+index 0000000..e60aacd
+--- /dev/null
++++ b/tests/glass_room_secrecy_test.gd
+@@ -0,0 +1,163 @@
++extends SceneTree
++## Milestone M8 acceptance (DESIGN.md 6.4 and 14): the secret reaches the performer and nobody else until the reveal.
++##
++## The match emits every message through one signal, and the network layer sends exactly those messages to exactly their
++## targets. So what an observer's client can ever receive is: every message addressed to ALL plus every message addressed
++## to that observer. This test records them over many full matches (several seeds, every guess mode and ticker setting,
++## a modifier in every round) and looks in all of them, field by field, for the secret's text, id and accepted answers.
++## It also checks that the network script only has the three RPCs it is meant to have.
++## Run with: godot --headless --path . --script res://tests/glass_room_secrecy_test.gd
++
++const S := GlassRoomMatch.State
++const REVEAL_KINDS := ["reveal", "scores", "match_summary"]
++const FORBIDDEN_KEYS := ["secret", "secret_id", "answer", "answers", "text", "length", "letters", "hash", "id", "groups"]
++
++var passed := 0
++var failed := 0
++
++
++func _init() -> void:
++	call_deferred("_run")
++
++
++func _run() -> void:
++	var lib := GlassSecretLibrary.load_default()
++	var configs := {
++		"default": func(c: GlassRoomConfig) -> void: pass,
++		"team guesses": func(c: GlassRoomConfig) -> void: c.guess_mode = GlassRoomConfig.GuessMode.TEAM,
++		"ticker off": func(c: GlassRoomConfig) -> void: c.performer_feedback = GlassRoomConfig.PerformerFeedback.NONE,
++		"ticker count only": func(c: GlassRoomConfig) -> void: c.performer_feedback = GlassRoomConfig.PerformerFeedback.COUNT_ONLY,
++		"no early end": func(c: GlassRoomConfig) -> void: c.early_end = GlassRoomConfig.EarlyEnd.OFF,
++		"performer confirm": func(c: GlassRoomConfig) -> void: c.allow_performer_confirm = true,
++	}
++	for name in configs:
++		var leaks := 0
++		var rounds := 0
++		var routing_bad := 0
++		for seed_value in range(1, 9):
++			var cfg := (load("res://Levels/Glass Room/Data/glass_room_config.tres") as GlassRoomConfig).duplicate() as GlassRoomConfig
++			cfg.modifier_chance = 1.0
++			configs[name].call(cfg)
++			var res := _play(cfg, lib, seed_value, 4)
++			rounds += res.rounds
++			leaks += res.leaks.size()
++			routing_bad += res.routing_bad.size()
++			if not res.leaks.is_empty():
++				print("    leak: ", res.leaks.slice(0, 3))
++			if not res.routing_bad.is_empty():
++				print("    routing: ", res.routing_bad.slice(0, 3))
++		_check(rounds >= 8 * 4 and leaks == 0, "%s: %d rounds in 8 matches, nothing secret in any message an observer can receive (%d leaks)" % [name, rounds, leaks])
++		_check(routing_bad == 0, "%s: private messages go only to the person they are for (%d wrong)" % [name, routing_bad])
++	var two := _play((load("res://Levels/Glass Room/Data/glass_room_config.tres") as GlassRoomConfig).duplicate(), lib, 3, 2)
++	_check(two.rounds == 2 and two.leaks.is_empty(), "two players: the one observer learns nothing before the reveal")
++	_test_network_script()
++	print("\nglass_room_secrecy_test: %d passed, %d failed" % [passed, failed])
++	quit(1 if failed > 0 else 0)
++
++
++## Plays a whole match with bots and returns what was leaked.
++func _play(cfg: GlassRoomConfig, lib: GlassSecretLibrary, seed_value: int, players: int) -> Dictionary:
++	var ids: Array[int] = []
++	for i in players:
++		ids.append(i + 1)
++	var m := GlassRoomMatch.new(cfg, lib, ids, seed_value)
++	var log: Array = []
++	m.message.connect(func(t, k, d): log.append([t, k, d.duplicate(true), m.round_index]))
++	for p in ids:
++		m.set_ready(p)
++	var bots := []
++	for p in ids:
++		bots.append(GlassRoomBot.new(p, 0.35, seed_value))
++	var t := 0.0
++	while m.state != S.MATCH_SUMMARY and t < 4000.0:
++		for b in bots:
++			b.update(m)
++		m.advance(0.1)
++		t += 0.1
++
++	var result := {"rounds": m.round_index, "leaks": [], "routing_bad": []}
++	var performer_of := {}       # round -> performer
++	var secret_of := {}          # round -> GlassSecret
++	var revealed := {}           # round -> true once the reveal message went out
++	for e in log:
++		if e[1] == "secret_assigned":
++			performer_of[e[3]] = e[0]
++			secret_of[e[3]] = lib.secrets.filter(func(s: GlassSecret) -> bool: return s.text == e[2]["secret"])[0]
++	for e in log:
++		var target: int = e[0]
++		var kind: String = e[1]
++		var data: Dictionary = e[2]
++		var round: int = e[3]
++		if kind == "reveal":
++			revealed[round] = true
++		# who is this message for? ALL, or one peer
++		match kind:
++			"secret_assigned", "guess_ticker", "idle_nudge":
++				if target != performer_of.get(round, -2):
++					result.routing_bad.append("%s went to %d, performer is %s" % [kind, target, performer_of.get(round)])
++			"guess_result":
++				if target == GlassRoomMatch.ALL or target == performer_of.get(round, -2) and data.get("left", 0) != 0:
++					result.routing_bad.append("guess_result went to %d" % target)
++				if data.keys() != ["result", "left"]:
++					result.routing_bad.append("guess_result has fields %s" % [data.keys()])
++		var reaches_observer: bool = target == GlassRoomMatch.ALL or target != int(performer_of.get(round, -2))
++		if kind == "secret_assigned" or not reaches_observer or revealed.has(round) or kind in REVEAL_KINDS or not secret_of.has(round):
++			continue
++		var secret: GlassSecret = secret_of[round]
++		for key in data:
++			if str(key) in FORBIDDEN_KEYS and not (kind == "round_state" and key == "id"):
++				result.leaks.append("%s has the field '%s'" % [kind, key])
++		if _mentions(data, secret):
++			result.leaks.append("%s to %d, round %d, secret '%s'" % [kind, target, round, secret.text])
++	return result
++
++
++## Does any string or number in this message contain the secret, its id or any accepted answer?
++func _mentions(value: Variant, secret: GlassSecret) -> bool:
++	if value is Dictionary:
++		for k in value:
++			if _mentions(k, secret) or _mentions(value[k], secret):
++				return true
++		return false
++	if value is Array:
++		return value.any(func(v): return _mentions(v, secret))
++	if not value is String and not value is StringName:
++		return false
++	var text := str(value)
++	if text.to_lower().contains(secret.id.to_lower()):
++		return true
++	var plain := GuessMatcher.normalize(text)
++	for answer in secret.answers:
++		var a := GuessMatcher.normalize(answer)
++		if a.length() >= 3 and (" " + plain + " ").contains(" " + a + " "):
++			return true
++	return false
++
++
++func _test_network_script() -> void:
++	var src := FileAccess.get_file_as_string("res://Levels/Glass Room/Scripts/glass_room_net.gd")
++	var rx := RegEx.new()
++	rx.compile("(\\w+)\\.rpc(?:_id)?\\(")
++	var calls := {}
++	for m in rx.search_all(src):
++		calls[m.get_string(1)] = true
++	var names := calls.keys()
++	names.sort()
++	_check(names == ["_c_msg", "_h_guess", "_pose"], "the network script makes exactly three kinds of RPC call %s" % [names])
++	_check(src.contains("@rpc(\"authority\", \"call_local\", \"reliable\")\nfunc _c_msg"), "only the host can send the public/private messages (authority RPC)")
++	_check(src.contains("if sender != performer:\n\t\treturn"), "a pose is only accepted from the current performer")
++	_check(src.contains("target == 1:\n\t\t_handle(kind, data)") and src.contains("_c_msg.rpc_id(target, kind, data)"), "a private message is sent to one peer with rpc_id, never broadcast")
++	var secret_writes := 0
++	for line in src.split("\n"):
++		if line.strip_edges().begins_with("secret_text =") or line.strip_edges().begins_with("secret_text :="):
++			secret_writes += 1
++	_check(secret_writes == 2, "the client stores the secret in exactly one place and clears it in one (%d writes)" % secret_writes)
++
++
++func _check(ok: bool, what: String) -> void:
++	if ok:
++		passed += 1
++		print("  ok   ", what)
++	else:
++		failed += 1
++		print("  FAIL ", what)
+diff --git a/tests/glass_room_secrecy_test.gd.uid b/tests/glass_room_secrecy_test.gd.uid
+new file mode 100644
+index 0000000..04ff0b2
+--- /dev/null
++++ b/tests/glass_room_secrecy_test.gd.uid
+@@ -0,0 +1 @@
++uid://8jr5ruarqac5
+-- 
+2.43.0
+

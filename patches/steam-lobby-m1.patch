@@ -1,0 +1,305 @@
+From 76a3185ea91e9682e32d9e0a968f515ce7aa1f33 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 8 Dec 2026 09:17:18 +0000
+Subject: [PATCH] Add SteamLobby autoload and wire start scene to Steam lobbies
+ with local fallback
+
+---
+ networking/steam/steam_lobby.gd | 149 ++++++++++++++++++++++++++++++++
+ project.godot                   |   1 +
+ ui/menus/start_scene.gd         |  80 ++++++++++++-----
+ 3 files changed, 210 insertions(+), 20 deletions(-)
+ create mode 100644 networking/steam/steam_lobby.gd
+
+diff --git a/networking/steam/steam_lobby.gd b/networking/steam/steam_lobby.gd
+new file mode 100644
+index 0000000..62e2371
+--- /dev/null
++++ b/networking/steam/steam_lobby.gd
+@@ -0,0 +1,149 @@
++extends Node
++## Steam lobby lifecycle: create, join, leave, ready state, and "start match".
++## This only manages the LOBBY (who is in the room). Game traffic comes later,
++## once the SteamMultiplayerPeer is created (see README, step 5).
++##
++## Steam is reached through SteamManager's singleton with call()/connect(), the
++## same way SteamManager does it, so the project still loads without the extension.
++
++signal lobby_changed(players: Array, lobby_id: String, is_host: bool)
++signal lobby_failed(reason: String)
++signal lobby_left
++## Emitted on every machine (host included) when the host presses Start.
++signal match_starting(level_path: String)
++
++const MAX_PLAYERS := 4
++const LOBBY_TYPE_FRIENDS_ONLY := 1  # Steam's ELobbyType: 0 private, 1 friends only, 2 public
++const ENTER_RESPONSE_SUCCESS := 1   # Steam's EChatRoomEnterResponse
++const KEY_READY := "ready"
++const KEY_START := "start_level"
++
++var lobby_id: int = 0
++var in_lobby: bool:
++	get: return lobby_id != 0
++
++var _steam: Object
++var _start_sent := false
++
++
++func _ready() -> void:
++	if not Engine.has_singleton("Steam"):
++		return
++	_steam = Engine.get_singleton("Steam")
++	_steam.connect("lobby_created", _on_lobby_created)
++	_steam.connect("lobby_joined", _on_lobby_joined)
++	_steam.connect("lobby_chat_update", _on_lobby_chat_update)
++	_steam.connect("lobby_data_update", _on_lobby_data_update)
++	# Fires when the player accepts a Steam invite or uses "Join Game" on a friend.
++	_steam.connect("join_requested", _on_join_requested)
++
++
++func is_available() -> bool:
++	return SteamManager.is_ready_for_multiplayer()
++
++
++func is_host() -> bool:
++	return in_lobby and int(_steam.call("getLobbyOwner", lobby_id)) == SteamManager.steam_id
++
++
++func host() -> void:
++	if not _ensure_steam():
++		return
++	_steam.call("createLobby", LOBBY_TYPE_FRIENDS_ONLY, MAX_PLAYERS)
++
++
++func join(id: int) -> void:
++	if not _ensure_steam():
++		return
++	_steam.call("joinLobby", id)
++
++
++func leave() -> void:
++	if in_lobby:
++		_steam.call("leaveLobby", lobby_id)
++	lobby_id = 0
++	_start_sent = false
++	lobby_left.emit()
++
++
++func set_ready(value: bool) -> void:
++	if in_lobby:
++		_steam.call("setLobbyMemberData", lobby_id, KEY_READY, "1" if value else "0")
++
++
++## Host only. Writes the chosen level into the lobby; every member (host too)
++## then receives it through lobby_data_update and emits match_starting.
++func start_match(level_path: String) -> void:
++	if is_host():
++		_steam.call("setLobbyData", lobby_id, KEY_START, level_path)
++
++
++func get_players() -> Array:
++	var players: Array = []
++	if not in_lobby:
++		return players
++	var owner_id := int(_steam.call("getLobbyOwner", lobby_id))
++	for i in int(_steam.call("getNumLobbyMembers", lobby_id)):
++		var member_id := int(_steam.call("getLobbyMemberByIndex", lobby_id, i))
++		players.append({
++			"id": member_id,
++			"name": str(_steam.call("getFriendPersonaName", member_id)),
++			"ready": str(_steam.call("getLobbyMemberData", lobby_id, member_id, KEY_READY)) == "1",
++			"host": member_id == owner_id,
++			"ping": -1,
++		})
++	return players
++
++
++func _ensure_steam() -> bool:
++	if not SteamManager.initialized and not SteamManager.initialize():
++		lobby_failed.emit("STEAM IS NOT RUNNING OR THE EXTENSION IS MISSING")
++		return false
++	if not SteamManager.is_ready_for_multiplayer():
++		lobby_failed.emit("STEAM MULTIPLAYER PEER EXTENSION IS MISSING")
++		return false
++	return true
++
++
++func _on_lobby_created(result: int, id: int) -> void:
++	if result != 1:  # k_EResultOK
++		lobby_failed.emit("COULD NOT CREATE LOBBY (STEAM ERROR %d)" % result)
++		return
++	lobby_id = id
++	_start_sent = false
++	_steam.call("setLobbyData", id, "game", "Hearsay")
++	set_ready(false)
++	_emit_changed()
++
++
++func _on_lobby_joined(id: int, _permissions: int, _locked: bool, response: int) -> void:
++	if response != ENTER_RESPONSE_SUCCESS:
++		lobby_failed.emit("COULD NOT JOIN LOBBY (STEAM RESPONSE %d)" % response)
++		return
++	lobby_id = id
++	_start_sent = false
++	set_ready(false)
++	_emit_changed()
++
++
++func _on_join_requested(id: int, _friend_id: int) -> void:
++	join(id)
++
++
++func _on_lobby_chat_update(id: int, _changed_id: int, _making_change_id: int, _state: int) -> void:
++	if id == lobby_id:
++		_emit_changed()  # someone joined, left, or disconnected
++
++
++func _on_lobby_data_update(_success: int, id: int, _member_id: int) -> void:
++	if id != lobby_id:
++		return
++	_emit_changed()
++	var level := str(_steam.call("getLobbyData", lobby_id, KEY_START))
++	if level != "" and not _start_sent:
++		_start_sent = true
++		match_starting.emit(level)
++
++
++func _emit_changed() -> void:
++	lobby_changed.emit(get_players(), str(lobby_id), is_host())
+diff --git a/project.godot b/project.godot
+index f02e8bd..e1189ca 100644
+--- a/project.godot
++++ b/project.godot
+@@ -18,6 +18,7 @@ config/icon="res://ui/icon.svg"
+ [autoload]
+ 
+ SteamManager="*res://networking/steam/steam_manager.gd"
++SteamLobby="*res://networking/steam/steam_lobby.gd"
+ 
+ [display]
+ 
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index 18c6032..2777c86 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -1,10 +1,12 @@
+ extends Node
+-## Main menu entry point. Creates a local test lobby until Steam matchmaking is ready.
++## Main menu entry point.
++## Uses a real Steam lobby when the Steam extension is ready; otherwise falls back
++## to a one-player local test lobby so the menu still works without Steam.
+ 
+ @export_file("*.tscn") var level_path := ""
+ @export var menus: MenuRoot
+ 
+-var _players: Array[Dictionary] = []
++var _players: Array[Dictionary] = []  # local test lobby only
+ 
+ 
+ func _ready() -> void:
+@@ -15,46 +17,84 @@ func _ready() -> void:
+ 	menus.leave_lobby_requested.connect(_on_leave_lobby)
+ 	menus.quit_requested.connect(func() -> void: get_tree().quit())
+ 
++	SteamLobby.lobby_changed.connect(_on_lobby_changed)
++	SteamLobby.lobby_failed.connect(_on_lobby_failed)
++	SteamLobby.lobby_left.connect(menus.show_lobby_connect)
++	SteamLobby.match_starting.connect(_load_level)
++
++
++func _use_steam() -> bool:
++	return SteamManager.available
++
+ 
+ func _on_host(player_name: String) -> void:
+-	_players = [{
+-		"id": 1,
+-		"name": player_name,
+-		"ready": false,
+-		"host": true,
+-		"ping": -1
+-	}]
+-	_show_room()
++	if _use_steam():
++		menus.set_lobby_busy(true)
++		menus.set_lobby_status("CREATING STEAM LOBBY...")
++		SteamLobby.host()
++		return
++	_players = [{"id": 1, "name": player_name, "ready": false, "host": true, "ping": -1}]
++	_show_local_room()
+ 	menus.set_lobby_status("LOCAL TEST LOBBY — STEAM IS NOT REQUIRED")
+ 
+ 
+-func _on_join(_player_name: String, _lobby_id: String) -> void:
+-	menus.set_lobby_status("JOINING REAL STEAM LOBBIES IS NOT AVAILABLE YET.", true)
++func _on_join(_player_name: String, lobby_id: String) -> void:
++	if not _use_steam():
++		menus.set_lobby_status("STEAM EXTENSION NOT FOUND, CANNOT JOIN", true)
++		return
++	menus.set_lobby_busy(true)
++	menus.set_lobby_status("JOINING STEAM LOBBY...")
++	SteamLobby.join(lobby_id.to_int())
+ 
+ 
+ func _on_ready_toggled(is_ready: bool) -> void:
++	if _use_steam():
++		SteamLobby.set_ready(is_ready)
++		return
+ 	if _players.is_empty():
+ 		return
+ 	_players[0]["ready"] = is_ready
+-	_show_room()
++	_show_local_room()
+ 
+ 
+-func _show_room() -> void:
+-	menus.show_lobby_room(_players, 1, true, "LOCAL TEST")
++func _on_start() -> void:
++	if _use_steam():
++		# Host only (the button is hidden for clients). Everyone, host included,
++		# loads the level when SteamLobby emits match_starting.
++		SteamLobby.start_match(level_path)
++		return
++	if _players.is_empty() or not _players[0].get("ready", false):
++		return
++	_load_level(level_path)
+ 
+ 
+ func _on_leave_lobby() -> void:
++	if _use_steam():
++		SteamLobby.leave()
++		return
+ 	_players.clear()
+ 	menus.show_lobby_connect()
+ 
+ 
+-func _on_start() -> void:
+-	if _players.is_empty() or not _players[0].get("ready", false):
+-		return
+-	if level_path == "":
++func _on_lobby_changed(players: Array, lobby_id: String, is_host: bool) -> void:
++	menus.set_lobby_busy(false)
++	menus.show_lobby_room(players, SteamManager.steam_id, is_host, lobby_id)
++
++
++func _on_lobby_failed(reason: String) -> void:
++	menus.set_lobby_busy(false)
++	menus.set_lobby_status(reason, true)
++
++
++func _show_local_room() -> void:
++	menus.show_lobby_room(_players, 1, true, "LOCAL TEST")
++
++
++func _load_level(path: String) -> void:
++	if path == "":
+ 		push_error("StartScene: set Level Path in the Inspector.")
+ 		return
+ 	menus.show_loading("LOADING")
+ 	await get_tree().process_frame
+ 	await get_tree().process_frame
+-	get_tree().change_scene_to_file(level_path)
++	get_tree().change_scene_to_file(path)
+-- 
+2.43.0
+

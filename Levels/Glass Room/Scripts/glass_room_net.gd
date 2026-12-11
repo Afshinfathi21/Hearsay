@@ -204,7 +204,11 @@ func _handle(kind: String, data: Dictionary) -> void:
 			if Campaign.active:
 				var gained := int(data["total"].get(multiplayer.get_unique_id(), 0)) * Campaign.GLASS_ROOM_POINT_VALUE
 				_center.text += "\n\nYOU GAIN %d POINTS" % gained
-				Campaign.report_done(Campaign.points + gained, false)
+				var best := 0
+				for v in data["total"].values():
+					best = maxi(best, int(v))
+				var my_score := int(data["total"].get(multiplayer.get_unique_id(), 0))
+				Campaign.report_done(Campaign.points + gained, false, my_score > 0 and my_score == best)
 			else:
 				_back_button.visible = true
 				Input.mouse_mode = Input.MOUSE_MODE_VISIBLE

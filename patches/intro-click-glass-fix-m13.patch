@@ -1,0 +1,122 @@
+From cc983e7f6fdf4e075cc4baa5360ef2f11cbdb887 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 11 Dec 2026 10:31:27 +0000
+Subject: [PATCH] Intro screen is clickable without Esc; Glass Room never
+ starts with fewer than 2 players
+
+---
+ networking/campaign.gd    | 17 ++++++++++++++++-
+ networking/local_lobby.gd |  4 ++++
+ ui/menus/start_scene.gd   | 17 ++++++++++++-----
+ 3 files changed, 32 insertions(+), 6 deletions(-)
+
+diff --git a/networking/campaign.gd b/networking/campaign.gd
+index 25aac31..7c196e3 100644
+--- a/networking/campaign.gd
++++ b/networking/campaign.gd
+@@ -85,6 +85,13 @@ func _process(_delta: float) -> void:
+ 		_last_scene = scene
+ 		if active and scene != null and LEVEL_INFO.has(scene.scene_file_path):
+ 			_hang_board(scene)
++	if _intro_state != Intro.NONE:
++		# The player script grabs the mouse when a level loads; the screen needs it free to be clicked,
++		# and nobody should walk around behind it.
++		Input.mouse_mode = Input.MOUSE_MODE_VISIBLE
++		var p := get_tree().get_first_node_in_group("player")
++		if p != null:
++			p.set("input_blocked", true)
+ 	if _intro_state == Intro.LOADING:
+ 		_check_intro_ready(scene)
+ 
+@@ -92,7 +99,11 @@ func _process(_delta: float) -> void:
+ # ------------------------------------------------------------------ starting
+ 
+ ## Host only: choose the level order. `first` is the level picked in the lobby.
+-func host_begin(first: String) -> void:
++## The Glass Room needs a performer and an observer: with fewer than 2 players another level goes first.
++## Returns the level that really starts.
++func host_begin(first: String, player_count := 2) -> String:
++	if first == GLASS_ROOM and player_count < 2:
++		first = BALANCE_SCALE
+ 	var rest: Array[String] = []
+ 	for l in ALL_LEVELS:
+ 		if l != first:
+@@ -104,6 +115,7 @@ func host_begin(first: String) -> void:
+ 	all_points.clear()
+ 	_done.clear()
+ 	_advancing = false
++	return first
+ 
+ 
+ ## Everybody (host included) when the game starts.
+@@ -433,6 +445,9 @@ func _on_intro_clicked() -> void:
+ func _on_players_ready() -> void:
+ 	if _intro_state == Intro.CLICKED:
+ 		_close_intro_now()
++		var p := get_tree().get_first_node_in_group("player")
++		if p != null:
++			p.set("input_blocked", false)
+ 		Input.mouse_mode = Input.MOUSE_MODE_CAPTURED
+ 
+ 
+diff --git a/networking/local_lobby.gd b/networking/local_lobby.gd
+index 7135912..cf2e94d 100644
+--- a/networking/local_lobby.gd
++++ b/networking/local_lobby.gd
+@@ -66,6 +66,10 @@ func leave() -> void:
+ 	lobby_left.emit()
+ 
+ 
++func player_count() -> int:
++	return _players.size()
++
++
+ func is_host() -> bool:
+ 	return active and multiplayer.multiplayer_peer != null and multiplayer.is_server()
+ 
+diff --git a/ui/menus/start_scene.gd b/ui/menus/start_scene.gd
+index f2645fd..2b7e578 100644
+--- a/ui/menus/start_scene.gd
++++ b/ui/menus/start_scene.gd
+@@ -12,7 +12,7 @@ var _level_index := 0
+ ## Balance Scale and Glass Room have full online rules; The Exit Room is a race through the same building.
+ const LEVELS := [
+ 	{"name": "BALANCE SCALE", "path": "res://Levels/Balance Scale/auction_chamber.tscn"},
+-	{"name": "GLASS ROOM", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
++	{"name": "GLASS ROOM (2+ PLAYERS)", "path": "res://Levels/Glass Room/Scenes/glass_room.tscn"},
+ 	{"name": "THE EXIT ROOM", "path": "res://Levels/The Exit Room/BaseLevel.tscn"},
+ ]
+ 
+@@ -43,6 +43,15 @@ func _selected_level() -> String:
+ 	return path if path != "" else level_path
+ 
+ 
++## Decides the level order and returns the level to start with (the Glass Room needs 2+ players).
++func _first_level(player_count: int) -> String:
++	var wanted := _selected_level()
++	var first := Campaign.host_begin(wanted, player_count)
++	if first != wanted:
++		menus.set_lobby_status("THE GLASS ROOM NEEDS 2+ PLAYERS. STARTING WITH THE BALANCE SCALE.")
++	return first
++
++
+ func _use_steam() -> bool:
+ 	return SteamManager.available
+ 
+@@ -84,11 +93,9 @@ func _on_start() -> void:
+ 		# connection FIRST so clients have something to connect to, then announces
+ 		# the level through the lobby.
+ 		if SteamSession.host_match():
+-			Campaign.host_begin(_selected_level())
+-			SteamLobby.start_match(_selected_level())
++			SteamLobby.start_match(_first_level(SteamLobby.get_players().size()))
+ 	else:
+-		Campaign.host_begin(_selected_level())
+-		LocalLobby.start_match(_selected_level())
++		LocalLobby.start_match(_first_level(LocalLobby.player_count()))
+ 
+ 
+ func _on_match_starting(path: String) -> void:
+-- 
+2.43.0
+

@@ -66,6 +66,10 @@ func leave() -> void:
 	lobby_left.emit()
 
 
+func player_count() -> int:
+	return _players.size()
+
+
 func is_host() -> bool:
 	return active and multiplayer.multiplayer_peer != null and multiplayer.is_server()
 
