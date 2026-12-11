@@ -4,7 +4,7 @@ A multiplayer pantomime level. One player (the performer) stands alone in a lit 
 acts out a secret concept using only their body. The other players (the observers) watch
 through a large glass wall, discuss by voice, and submit guesses.
 
-**Status: Stage 2. Gesture system (M1–M4) and environment (M5) built; see DESIGN.md sections 17 and 18.**
+**Status: playable. Gesture system, environment, secrets, round logic, networking, HUD, sound, handicaps and a 105-secret deck are built; see DESIGN.md sections 17 to 21.**
 Read [`DESIGN.md`](DESIGN.md) for the complete design, architecture and roadmap.
 
 ## What lives here
@@ -24,3 +24,12 @@ Everything specific to this level. Shared systems stay outside it.
 * `assets/glass_room/`: models, materials, textures and audio made for this level.
 * `tests/`: headless tests, as for every other level. Glass Room tests are named
   `glass_room_*_test.gd`, gesture tests `gesture_*_test.gd`.
+
+Run the Glass Room tests (`<godot>` = Godot 4.7):
+
+```
+for t in glass_room_secrets glass_room_match glass_room_modifier glass_room_secrecy; do
+  <godot> --headless --path . --script res://tests/${t}_test.gd
+done
+<godot> --headless --path . res://tests/glass_room_net_test.tscn      # needs the autoloads, so it runs as a scene
+```

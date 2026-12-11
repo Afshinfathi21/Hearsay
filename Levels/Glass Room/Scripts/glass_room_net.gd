@@ -43,10 +43,33 @@ var _pose_timer := 0.0
 var _last_sent := PackedByteArray()
 var _typing := false
 
+const FADE_OUT := 0.35       # seconds to black before a player is moved between the rooms
+const FADE_IN := 0.5
+const TICK_SECONDS := 10     # the clock ticks this many seconds before the end of the performance
+
+var modifier := GlassRoomModifier.NONE      # this round's handicap (public)
+
+var _scores: Dictionary = {}
+var _log_lines: Array[String] = []
+var _state_total := 1.0
+var _last_tick := -1
+var _pending_teleport := false
+var _pending_transform := Transform3D.IDENTITY
+var _fade_tween: Tween
+var _sfx: GlassRoomSfx
+var _fade: ColorRect
+var _bar: ProgressBar
+var _bar_fill: StyleBoxFlat
+
 var _status: Label
+var _role: Label
+var _mod_label: Label
 var _card: Label
 var _center: Label
 var _feedback: Label
+var _help: Label
+var _log: Label
+var _board: Label
 var _guess_row: HBoxContainer
 var _guess_edit: LineEdit
 var _back_button: Button
@@ -59,6 +82,8 @@ func _ready() -> void:
 	if mannequin != null:
 		mannequin.queue_free()   # a real performer takes its place
 	_build_ui()
+	_sfx = GlassRoomSfx.new()
+	add_child(_sfx)
 	NetPlayers.players_ready.connect(_on_players_ready, CONNECT_ONE_SHOT)
 
 
@@ -87,6 +112,8 @@ func _process(delta: float) -> void:
 		match_node.advance(delta)
 	time_left = maxf(0.0, time_left - delta)
 	_update_ui()
+	_tick_sounds()
+	_hold_performer_in_place()
 	if performer == multiplayer.get_unique_id() and _gesture_input != null and _gesture_input.enabled:
 		_pose_timer += delta
 		if _pose_timer >= POSE_INTERVAL:
@@ -135,30 +162,45 @@ func _handle(kind: String, data: Dictionary) -> void:
 		"guess_result":
 			guesses_left = int(data.get("left", guesses_left))
 			_feedback.text = "%s   (%d LEFT)" % [RESULT_TEXT.get(int(data["result"]), "?"), guesses_left]
+			match int(data["result"]):
+				GuessBook.Result.CORRECT: _sfx.play("correct")
+				GuessBook.Result.WRONG: _sfx.play("wrong")
+				_: _sfx.play("reject")
 		"guess_ticker":
 			if data.has("text"):
-				_feedback.text = "%s GUESSED \"%s\"  %s" % [_name(int(data["peer"])), str(data["text"]).to_upper(), "✔" if bool(data["correct"]) else "✘"]
+				_add_log("%s:  \"%s\"  %s" % [_name(int(data["peer"])), str(data["text"]).to_upper(), "✔" if bool(data["correct"]) else "✘"])
 			else:
-				_feedback.text = "GUESSES SO FAR: %d" % int(data["count"])
+				_add_log("GUESSES SO FAR: %d" % int(data["count"]), true)
 		"observer_solved":
 			_flash("%s GOT IT" % _name(int(data["peer"])))
+			if int(data["peer"]) != multiplayer.get_unique_id():
+				_sfx.play("solved")
 		"box_locking":
 			_flash("GUESSING CLOSES SOON")
+			_sfx.play("lock")
 		"idle_nudge":
 			_flash("MOVE! SHOW THEM SOMETHING")
+			_sfx.play("nudge")
 		"reveal":
 			_center.text = "THE ANSWER WAS\n%s" % str(data["secret"]).to_upper()
 			_center.visible = true
+			_sfx.play("reveal")
 		"scores":
+			_scores = (data["total"] as Dictionary).duplicate()
+			_refresh_board()
 			_center.text = _scores_text("SCORES", data["total"])
 			_center.visible = true
+			_sfx.play("score")
 		"round_aborted":
 			_flash("ROUND CANCELLED")
+			_sfx.play("cancel")
 		"player_left":
 			_flash("%s LEFT" % _name(int(data["peer"])))
 		"match_summary":
 			_center.text = _scores_text("FINAL SCORES", data["total"])
 			_center.visible = true
+			_sfx.play("win")
+			_fade.color.a = 0.0
 			if Campaign.active:
 				var gained := int(data["total"].get(multiplayer.get_unique_id(), 0)) * Campaign.GLASS_ROOM_POINT_VALUE
 				_center.text += "\n\nYOU GAIN %d POINTS" % gained
@@ -172,30 +214,43 @@ func _handle(kind: String, data: Dictionary) -> void:
 
 
 func _on_round_state(data: Dictionary) -> void:
+	var previous := state
 	state = int(data["state"])
 	performer = int(data["performer"])
 	round_number = int(data["round"])
 	category = str(data["category"])
+	modifier = str(data.get("modifier", GlassRoomModifier.NONE))
 	time_left = float(data["time_left"])
+	_state_total = maxf(time_left, 0.01)
+	_last_tick = -1
 	if state == S.ROUND_SETUP:
 		guesses_left = -1
 		_feedback.text = ""
 		_center.visible = false
+		_log_lines.clear()
+		_log.text = ""
+		_sfx.play("round")
+		_refresh_board()
+		if modifier != GlassRoomModifier.NONE:
+			_flash("HANDICAP: %s" % GlassRoomModifier.label(modifier))
+	if state == S.PERFORMANCE and previous != S.PERFORMANCE:
+		_sfx.play("go")
 	if state != S.REVEAL and state != S.SCORING:
 		_center.visible = false
 	var me := multiplayer.get_unique_id()
 	match state:
 		S.TRANSIT_OUT:
 			if performer == me:
-				_teleport(env.performer_spawn)
+				_travel(env.performer_spawn)
 				_enable_gestures(true)
+				GlassRoomModifier.apply(_gesture_input, modifier)
 			else:
-				_teleport(_my_observer_spot())
+				_travel(_my_observer_spot())
 		S.TRANSIT_BACK, S.NEXT_PERFORMER, S.MATCH_SUMMARY:
 			# The performer walks back (also when the round was cancelled).
 			if _gesture_input != null and _gesture_input.enabled:
 				_enable_gestures(false)
-				_teleport(_my_observer_spot())
+				_travel(_my_observer_spot())
 			if state != S.TRANSIT_BACK:
 				secret_text = ""
 
@@ -204,6 +259,23 @@ func _my_observer_spot() -> Transform3D:
 	var spots := env.observer_spawns
 	var slot := int(NetPlayers.slots.get(multiplayer.get_unique_id(), 0))
 	return spots[slot % spots.size()]
+
+
+## Fade to black, move the player, fade back in. A second move that starts before the first one landed finishes the first.
+func _travel(t: Transform3D) -> void:
+	if _fade_tween != null and _fade_tween.is_valid():
+		_fade_tween.kill()
+		if _pending_teleport:
+			_teleport(_pending_transform)
+			_pending_teleport = false
+	_pending_transform = t
+	_pending_teleport = true
+	_fade_tween = create_tween()
+	_fade_tween.tween_property(_fade, "color:a", 1.0, FADE_OUT)
+	_fade_tween.tween_callback(func() -> void:
+		_teleport(_pending_transform)
+		_pending_teleport = false)
+	_fade_tween.tween_property(_fade, "color:a", 0.0, FADE_IN)
 
 
 func _teleport(t: Transform3D) -> void:
@@ -230,12 +302,13 @@ func _enable_gestures(on: bool) -> void:
 		add_child(_gesture_input)
 	_gesture_input.enabled = on
 	if not on:
+		GlassRoomModifier.apply(_gesture_input, GlassRoomModifier.NONE)
 		_gesture_input.reset_all()
 		_gestures.set_target_pose(GesturePose.new())
 
 
 func _send_pose() -> void:
-	var bytes := _gesture_input.pose.pack()
+	var bytes := _gesture_input.output_pose().pack()
 	if bytes == _last_sent:
 		return
 	_last_sent = bytes
@@ -278,12 +351,75 @@ func _build_ui() -> void:
 	var layer := CanvasLayer.new()
 	layer.layer = 8
 	add_child(layer)
-	_status = _label(layer, 18, Control.PRESET_CENTER_TOP, 16)
-	_card = _label(layer, 26, Control.PRESET_CENTER_TOP, 60)
-	_card.add_theme_color_override("font_color", Color(1.0, 0.82, 0.35))
+
+	# one column at the top: clock, timer bar, role, handicap, secret card (hidden labels take no room)
+	var top := VBoxContainer.new()
+	top.set_anchors_and_offsets_preset(Control.PRESET_TOP_WIDE)
+	top.offset_top = 12.0
+	top.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	top.add_theme_constant_override("separation", 6)
+	layer.add_child(top)
+	_status = _column_label(top, 18, Color(1, 1, 1))
+	_bar = ProgressBar.new()
+	_bar.show_percentage = false
+	_bar.max_value = 100.0
+	_bar.custom_minimum_size = Vector2(420, 10)
+	_bar.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	_bar.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	var bar_bg := StyleBoxFlat.new()
+	bar_bg.bg_color = Color(0, 0, 0, 0.55)
+	_bar_fill = StyleBoxFlat.new()
+	_bar_fill.bg_color = Color(0.35, 0.75, 1.0)
+	_bar.add_theme_stylebox_override("background", bar_bg)
+	_bar.add_theme_stylebox_override("fill", _bar_fill)
+	top.add_child(_bar)
+	_role = _column_label(top, 22, Color(0.8, 0.9, 1.0))
+	_mod_label = _column_label(top, 22, Color(1.0, 0.55, 0.2))
+	_card = _column_label(top, 30, Color(1.0, 0.82, 0.35))
+
 	_center = _label(layer, 40, Control.PRESET_CENTER, 0)
 	_center.visible = false
 	_feedback = _label(layer, 20, Control.PRESET_CENTER_BOTTOM, -150)
+
+	# the performer's controls, bottom centre
+	_help = _label(layer, 14, Control.PRESET_CENTER_BOTTOM, -120)
+	_help.text = GestureInput.help_text()
+	_help.add_theme_color_override("font_color", Color(0.85, 0.88, 0.95, 0.85))
+
+	# the performer's guess log, left
+	_log = Label.new()
+	_log.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_log.anchor_right = 0.4
+	_log.anchor_top = 0.3
+	_log.anchor_bottom = 0.7
+	_log.offset_left = 16.0
+	_log.add_theme_font_size_override("font_size", 18)
+	_log.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	_log.add_theme_constant_override("outline_size", 6)
+	layer.add_child(_log)
+
+	# live scores, top right
+	_board = Label.new()
+	_board.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_board.anchor_left = 0.72
+	_board.anchor_right = 1.0
+	_board.offset_top = 12.0
+	_board.offset_right = -16.0
+	_board.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	_board.add_theme_font_size_override("font_size", 16)
+	_board.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	_board.add_theme_constant_override("outline_size", 6)
+	layer.add_child(_board)
+
+	# black overlay for the walk between the rooms (above everything)
+	var fade_layer := CanvasLayer.new()
+	fade_layer.layer = 20
+	add_child(fade_layer)
+	_fade = ColorRect.new()
+	_fade.color = Color(0, 0, 0, 0)
+	_fade.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	_fade.set_anchors_preset(Control.PRESET_FULL_RECT)
+	fade_layer.add_child(_fade)
 
 	_guess_row = HBoxContainer.new()
 	_guess_row.visible = false
@@ -307,6 +443,18 @@ func _build_ui() -> void:
 	layer.add_child(_back_button)
 
 
+func _column_label(parent: Node, size: int, color: Color) -> Label:
+	var l := Label.new()
+	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	l.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	l.add_theme_font_size_override("font_size", size)
+	l.add_theme_color_override("font_color", color)
+	l.add_theme_color_override("font_outline_color", Color(0, 0, 0, 0.9))
+	l.add_theme_constant_override("outline_size", 8)
+	parent.add_child(l)
+	return l
+
+
 func _label(parent: Node, size: int, preset: int, y: float) -> Label:
 	var l := Label.new()
 	l.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
@@ -327,16 +475,89 @@ func _label(parent: Node, size: int, preset: int, y: float) -> Label:
 func _update_ui() -> void:
 	var me := multiplayer.get_unique_id()
 	var names := ["LOADING", "GET READY", "WALKING TO THE ROOMS", "PREPARE", "PERFORMING", "TIME'S UP", "REVEAL", "SCORING", "WALKING BACK", "NEXT PERFORMER", "MATCH OVER"]
+	var is_performer := performer == me
+	var in_round := state >= S.ROUND_SETUP and state <= S.CLOSED and performer != -1
 	if state >= 0:
 		_status.text = "ROUND %d   ·   %s   ·   %d" % [round_number, names[state], int(ceil(time_left))]
-		if category != "" and performer != me:
+		if category != "" and not is_performer:
 			_status.text += "   ·   CATEGORY: %s" % category.to_upper()
-	var is_performer := performer == me
+
+	var timed := state in [S.TRANSIT_OUT, S.PREPARATION, S.PERFORMANCE, S.CLOSED, S.REVEAL, S.SCORING, S.TRANSIT_BACK]
+	_bar.visible = timed
+	_bar.value = clampf(time_left / _state_total, 0.0, 1.0) * 100.0
+	var hurry := state == S.PERFORMANCE and time_left <= float(TICK_SECONDS)
+	_bar_fill.bg_color = Color(1.0, 0.35, 0.3) if hurry else Color(0.35, 0.75, 1.0)
+
+	_role.visible = in_round
+	if is_performer:
+		_role.text = "YOU ARE THE PERFORMER   ·   ACT IT OUT, NO TALKING, NO WRITING"
+		_role.add_theme_color_override("font_color", Color(1.0, 0.82, 0.35))
+	else:
+		_role.text = "YOU ARE AN OBSERVER   ·   WATCH, TALK AND GUESS"
+		_role.add_theme_color_override("font_color", Color(0.8, 0.9, 1.0))
+	_mod_label.visible = in_round and modifier != GlassRoomModifier.NONE
+	_mod_label.text = "HANDICAP: %s   (%s)" % [GlassRoomModifier.label(modifier), GlassRoomModifier.description(modifier).trim_suffix(".").to_lower()]
+
 	_card.visible = is_performer and secret_text != "" and state >= S.ROUND_SETUP and state <= S.CLOSED
-	_card.text = "ACT OUT:  %s\n(%s)" % [secret_text.to_upper(), "YOU ARE THE PERFORMER"]
+	_card.text = "ACT OUT:  %s" % secret_text.to_upper()
+	_help.visible = is_performer and state >= S.TRANSIT_OUT and state <= S.CLOSED
+	_log.visible = is_performer and state >= S.PERFORMANCE and state <= S.CLOSED
+	_board.visible = state >= S.ROUND_SETUP and state != S.MATCH_SUMMARY
 	_guess_row.visible = not is_performer and (state == S.PERFORMANCE or state == S.CLOSED) and performer != -1
 	if not _guess_row.visible and _typing:
 		_stop_typing()
+
+
+## The clock ticks in the last seconds of the performance (and counts the performer in).
+func _tick_sounds() -> void:
+	if state != S.PERFORMANCE and state != S.PREPARATION:
+		_last_tick = -1
+		return
+	var limit := TICK_SECONDS if state == S.PERFORMANCE else 3
+	var sec := int(ceil(time_left))
+	if sec > limit or sec <= 0 or sec == _last_tick:
+		return
+	_last_tick = sec
+	_sfx.play("tick_hurry" if sec <= 3 else "tick")
+
+
+## LIMITED_MOVEMENT: the performer cannot leave a small circle round the spawn point. Only applied once they are
+## standing in the performer room (during the fade they are still elsewhere).
+func _hold_performer_in_place() -> void:
+	if modifier != GlassRoomModifier.LIMITED_MOVEMENT or performer != multiplayer.get_unique_id():
+		return
+	if _gesture_input == null or not _gesture_input.enabled or state < S.TRANSIT_OUT or state > S.CLOSED:
+		return
+	var p := NetPlayers.local_player()
+	if p == null:
+		return
+	var anchor := env.performer_spawn.origin
+	var here := p.global_position
+	if Vector2(here.x - anchor.x, here.z - anchor.z).length() > 3.0:
+		return   # still on the way (or not arrived yet)
+	var held := GlassRoomModifier.clamp_position(modifier, anchor, here)
+	if held != here:
+		p.global_position = held
+		p.velocity.x = 0.0
+		p.velocity.z = 0.0
+
+
+func _add_log(line: String, replace_last := false) -> void:
+	if replace_last and not _log_lines.is_empty():
+		_log_lines[_log_lines.size() - 1] = line
+	else:
+		_log_lines.append(line)
+	while _log_lines.size() > 8:
+		_log_lines.pop_front()
+	_log.text = "GUESSES\n" + "\n".join(_log_lines)
+
+
+func _refresh_board() -> void:
+	var totals := _scores.duplicate()
+	for id in NetPlayers.names:
+		if not totals.has(id):
+			totals[id] = 0
+	_board.text = _scores_text("SCORES", totals)
 
 
 func _unhandled_input(event: InputEvent) -> void:

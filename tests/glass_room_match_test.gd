@@ -164,7 +164,7 @@ func _test_no_secret_leak() -> void:
 			assigned_to_performer = assigned_to_performer and m.performed[r - 1] == secrets_by_round[r][0]
 		_check(leaks.is_empty() and assigned_to_performer and secrets_by_round.size() == 4, "seed %d: secret only to the performer; never in a public or observer message before REVEAL %s" % [seed_value, leaks])
 	var pub := _match([1, 2]).call("_public_state") as Dictionary
-	_check(pub.keys().all(func(k): return k in ["state", "round", "performer", "category", "difficulty", "time_left"]), "round_state has only the documented, secret-free fields")
+	_check(pub.keys().all(func(k): return k in ["state", "round", "performer", "category", "difficulty", "modifier", "time_left"]), "round_state has only the documented, secret-free fields")
 
 
 ## Does a message contain the secret, its length, or the guesser's own words? (Guess results carry only a result code.)

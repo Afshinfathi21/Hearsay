@@ -26,6 +26,17 @@ var active_side := GesturePose.RIGHT
 ## A comfortable place for a hand that was just raised (in front of the shoulder).
 const ARM_START := Vector3(0.12, 0.05, 0.32)
 
+## Handicaps for a round (set through GlassRoomModifier on the performer's machine; nothing here is networked).
+## A locked arm hangs down and cannot be raised. In slow motion every movement is rate-limited, and the limited
+## pose (`output_pose()`) is what both the controller and the network get.
+const SLOW_HAND_SPEED := 0.25      # metres per second
+const SLOW_ANGLE_SPEED := 35.0     # degrees per second (head, torso, wrist)
+const SLOW_SHRUG_SPEED := 0.6      # full shrug per second
+
+var arm_locked: Array = [false, false]
+var slow_motion := false
+
+var _slow := GesturePose.new()
 var _holding := -1
 var _head_mode := false
 var _held: Dictionary = {}     # keycode -> true while held
@@ -59,7 +70,7 @@ func _input(event: InputEvent) -> void:
 		set_key_held(key.keycode, key.pressed)
 
 
-func _process(_delta: float) -> void:
+func _process(delta: float) -> void:
 	if not enabled:
 		return
 	pose.torso_lean = lean_forward_degrees if _held.get(KEY_Q, false) else 0.0
@@ -68,8 +79,9 @@ func _process(_delta: float) -> void:
 		side = lean_side_degrees * (-1.0 if _held.get(KEY_SHIFT, false) else 1.0)
 	pose.torso_side = side
 	pose.shrug = 1.0 if _held.get(KEY_H, false) else pose.shrug if _library_shrug else 0.0
+	_enforce_locks()
 	if controller != null:
-		controller.set_target_pose(pose)
+		controller.set_target_pose(_step_output(delta))
 
 
 var _library_shrug := false
@@ -78,6 +90,8 @@ var _library_shrug := false
 # ------------------------------------------------------------------ actions (also used by tests)
 
 func raise_arm(side: int) -> void:
+	if arm_locked[side]:
+		return
 	if not pose.arm_active[side]:
 		pose.arm_active[side] = true
 		if (pose.arm_target[side] as Vector3).distance_to(GesturePose.ARM_DOWN) < 0.05:
@@ -86,6 +100,8 @@ func raise_arm(side: int) -> void:
 
 
 func move_hand(side: int, relative: Vector2) -> void:
+	if arm_locked[side]:
+		return
 	raise_arm(side)
 	var t: Vector3 = pose.arm_target[side]
 	t.x += relative.x * mouse_sensitivity * (1.0 if side == GesturePose.RIGHT else -1.0)   # mouse right = character's right
@@ -94,6 +110,8 @@ func move_hand(side: int, relative: Vector2) -> void:
 
 
 func push_hand_depth(side: int, amount: float) -> void:
+	if arm_locked[side]:
+		return
 	raise_arm(side)
 	var t: Vector3 = pose.arm_target[side]
 	t.z += amount
@@ -102,11 +120,15 @@ func push_hand_depth(side: int, amount: float) -> void:
 
 func set_hand_preset(preset: int, side := -1) -> void:
 	var s := active_side if side < 0 else side
+	if arm_locked[s]:
+		return
 	pose.hand[s] = preset
 
 
 func roll_wrist(degrees: float, side := -1) -> void:
 	var s := active_side if side < 0 else side
+	if arm_locked[s]:
+		return
 	pose.hand_roll[s] = clampf(pose.hand_roll[s] + degrees, -GesturePose.ROLL_MAX, GesturePose.ROLL_MAX)
 
 
@@ -134,6 +156,8 @@ func lower_arms() -> void:
 func reset_all() -> void:
 	pose = GesturePose.new()
 	_library_shrug = false
+	_slow = pose.copy()
+	_enforce_locks()
 
 
 func apply_library(pose_name: String) -> void:
@@ -142,6 +166,58 @@ func apply_library(pose_name: String) -> void:
 		return
 	pose = p
 	_library_shrug = p.shrug > 0.0
+	_enforce_locks()
+
+
+## Tie (or free) one arm for the round. A tied arm drops at once and nothing can raise it.
+func set_arm_locked(side: int, locked: bool) -> void:
+	arm_locked[side] = locked
+	if locked and active_side == side:
+		active_side = 1 - side
+	_enforce_locks()
+
+
+## Slow motion on or off. Starts from the current pose, so nothing jumps.
+func set_slow_motion(on: bool) -> void:
+	if on and not slow_motion:
+		_slow = pose.copy()
+	slow_motion = on
+
+
+## The pose to show and to send: the player's pose, or its rate-limited version in slow motion.
+func output_pose() -> GesturePose:
+	return _slow if slow_motion else pose
+
+
+func _enforce_locks() -> void:
+	for side in 2:
+		if arm_locked[side]:
+			pose.arm_active[side] = false
+			pose.arm_target[side] = GesturePose.ARM_DOWN
+			pose.hand[side] = GesturePose.Hand.RELAXED
+			pose.hand_roll[side] = 0.0
+
+
+func _step_output(delta: float) -> GesturePose:
+	if not slow_motion:
+		return pose
+	var want := pose
+	var hand_step := SLOW_HAND_SPEED * delta
+	var angle_step := SLOW_ANGLE_SPEED * delta
+	for side in 2:
+		_slow.arm_active[side] = want.arm_active[side]
+		_slow.hand[side] = want.hand[side]
+		_slow.arm_target[side] = (_slow.arm_target[side] as Vector3).move_toward(want.arm_target[side] as Vector3, hand_step)
+		_slow.hand_roll[side] = move_toward(float(_slow.hand_roll[side]), float(want.hand_roll[side]), angle_step)
+	_slow.head_yaw = move_toward(_slow.head_yaw, want.head_yaw, angle_step)
+	_slow.head_pitch = move_toward(_slow.head_pitch, want.head_pitch, angle_step)
+	_slow.head_tilt = move_toward(_slow.head_tilt, want.head_tilt, angle_step)
+	_slow.torso_lean = move_toward(_slow.torso_lean, want.torso_lean, angle_step)
+	_slow.torso_side = move_toward(_slow.torso_side, want.torso_side, angle_step)
+	_slow.torso_twist = move_toward(_slow.torso_twist, want.torso_twist, angle_step)
+	_slow.shrug = move_toward(_slow.shrug, want.shrug, SLOW_SHRUG_SPEED * delta)
+	_slow.posture = want.posture
+	return _slow
 
 
 func set_key_held(keycode: int, held: bool) -> void:

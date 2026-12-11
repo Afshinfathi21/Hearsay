@@ -936,7 +936,7 @@ func _finish(doors: Array[Node3D]) -> void:
 	for c in rooms[start_room].cells:
 		spawn_points.append(_gm.to_global(_gm.map_to_local(Vector3i(c.x, 0, c.y)) + Vector3(0, 0.1, 0)))
 	if player != null:
-		player.global_position = spawn_points[spawn_points.size() / 2]
+		player.global_position = spawn_points[1]      # not the middle cell: the level board stands there
 
 
 func _sit_on_base_floor() -> void:

@@ -466,7 +466,8 @@ elimination systems.
 | Shadow | silhouette shader / render path | moderate; art work |
 | Objects Only | props and interaction | most work; breaks the "nothing in the room" rule |
 
-None is in the MVP.
+None is in the MVP. **Built later (section 21):** One-Handed (left or right), Slow Motion and Limited Movement.
+Reverse, Frozen Face, Two Concepts, Shadow and Objects Only are still open.
 
 ---
 
@@ -679,10 +680,37 @@ Performer confirm (D5 fallback) is off by default. Format: `Data/README.md`. Hos
   `secret_assigned` (performer only), `guess_result` (guesser only: result code and guesses left), `guess_ticker`
   (performer only, per config), `observer_solved`, `box_locking`, `idle_nudge` (performer only), `reveal`, `scores`,
   `round_aborted`, `player_left`, `match_summary`. M8 maps these to RPCs.
-* `round_state` carries only state, round, performer, category, difficulty and time left.
+* `round_state` carries only state, round, performer, category, difficulty, modifier (section 21) and time left.
 * Covered edge cases: 1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15. Joining is only possible while loading; a loading
   timeout drops players who never get ready.
 * New config values: `load_timeout` (30 s), `round_setup_time` (2 s), `abort_notice_time` (3 s).
 * Team mode scoring: a correct team answer gives every observer the first-correct points.
 * Bots peek at the host's secret to "guess well"; they exist only for offline play and tests.
 * Result for the shared layer (D10): `result()` returns points per player, eliminated ids and the end reason.
+
+---
+
+## 21. Stage 2 progress: finishing the level (polish, content, modifiers)
+
+* **Sound** (`glass_room_sfx.gd`, extends the shared `Sfx`): synthesised, no files. Clock ticks in the last 10 s of a
+  performance (faster in the last 3 s) and in the last 3 s of preparation; go, round, correct, wrong, reject, someone
+  else solved it, box locking, idle nudge, reveal, score, cancelled, win. Replace with real samples by editing `_stream`.
+* **Fade** between the rooms: 0.35 s to black, move, 0.5 s back. A second move that starts early finishes the first.
+* **HUD** (`glass_room_net.gd`): one column at the top (clock, timer bar that turns red in the last 10 s, role banner,
+  handicap banner, secret card), live scores top right, the performer's control hints at the bottom and the performer's
+  guess log on the left (last 8 guesses).
+* **Content**: 105 secrets (was 44): 28 objects, 30 actions, 18 situations, 16 abstract, 13 scenarios. The deck-overlap
+  test caught typo-level clashes (for example "sweeping" and "sleeping", "flight" and "fright"), so new entries must pass
+  `glass_room_secrets_test.gd`.
+* **Modifiers** (`glass_room_modifier.gd`): `GlassRoomConfig.modifier_chance` (default 0.3) and `modifiers` (empty = all).
+  Rolled by the host with its own generator, so they never change which secrets a seed gives and never change points.
+  They travel in the public `round_state` (everyone sees the handicap) and are enforced on the performer's machine:
+  * *Left / Right arm tied*: the arm hangs down and nothing (mouse, hand keys, library poses) can raise it.
+  * *Slow motion*: hand 0.25 m/s, head, torso and wrist 35 degrees/s. The limit applies to what is sent, so observers see it.
+  * *Stay on the spot*: the performer is held inside a 0.6 m circle round the spawn point (jumping and gestures still work).
+* **Tests**: `glass_room_secrecy_test.gd` records every message an observer could receive over 48 full matches in 6
+  config variants (guess mode, ticker, early end, confirm) with a modifier in every round, and fails on any secret, id or
+  answer before the reveal; it also checks routing and that the network script has only three RPCs.
+  `glass_room_modifier_test.gd` covers the roll, the tied arm, slow motion and the match rules.
+  `glass_room_net_test.gd` drives the HUD, ticks, sounds and fade; it needs the autoloads, so it runs as a scene.
+* Not done: voice chat (needs Steam voice, not in the project), and a real-network playtest with several players.

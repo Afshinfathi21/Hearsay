@@ -43,3 +43,8 @@ enum EarlyEnd { OFF, ALL_CORRECT, FIRST_CORRECT }
 @export var performer_points_per_solver := 4
 @export var performer_speed_bonus_max := 4
 @export var wrong_guess_penalty := 0
+
+@export_group("Modifiers (DESIGN.md section 11)")
+@export_range(0.0, 1.0) var modifier_chance := 0.3          # chance that a round gets a handicap for the performer
+## Which handicaps may be rolled (ids from GlassRoomModifier); empty = all of them.
+@export var modifiers: Array[String] = []

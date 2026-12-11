@@ -19,6 +19,7 @@ enum EndReason { NONE, COMPLETED, ABANDONED, HOST_LEFT }
 var config: GlassRoomConfig
 var library: GlassSecretLibrary
 var rng := RandomNumberGenerator.new()
+var mod_rng := RandomNumberGenerator.new()   # modifiers have their OWN generator: they never depend on, or change, the secret picks
 
 var state: State = State.LOADING
 var now := 0.0                         # host clock (seconds)
@@ -31,6 +32,7 @@ var queue: Array[int] = []             # who still has to perform
 var performed: Array[int] = []
 var performer := -1
 var secret: GlassSecret
+var modifier := GlassRoomModifier.NONE   # this round's handicap for the performer (public: everybody is told)
 var book: GuessBook
 var used_secret_ids := PackedStringArray()
 var last_category := ""
@@ -48,6 +50,7 @@ func _init(p_config: GlassRoomConfig, p_library: GlassSecretLibrary, p_players: 
 	library = p_library
 	players = p_players.duplicate()
 	rng.seed = seed_value
+	mod_rng.seed = seed_value ^ 0x4D4F44
 	for p in players:
 		scores[p] = 0
 
@@ -163,6 +166,7 @@ func abort_round(reason: String) -> void:
 		queue.push_front(performer)
 		performed.erase(performer)
 	secret = null
+	modifier = GlassRoomModifier.NONE
 	book = null
 	performer = -1
 	round_points = {}
@@ -322,6 +326,7 @@ func _pick_next() -> void:
 		return
 	used_secret_ids.append(secret.id)
 	last_category = secret.category
+	modifier = GlassRoomModifier.roll(mod_rng, config.modifier_chance, config.modifiers)
 	round_index += 1
 	book = null
 	_send(performer, "secret_assigned", {"round": round_index, "secret": secret.text})
@@ -353,6 +358,7 @@ func _public_state() -> Dictionary:
 		"state": state, "round": round_index, "performer": performer,
 		"category": secret.category if secret != null else "",
 		"difficulty": secret.difficulty if secret != null else 0,
+		"modifier": modifier if secret != null else GlassRoomModifier.NONE,
 		"time_left": time_left(),
 	}
 

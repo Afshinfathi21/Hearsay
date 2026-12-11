@@ -2,7 +2,7 @@
 
 * `glass_room_config.tres` (`GlassRoomConfig`): every timing and rule number (timings, guess limit and mode, ticker,
   early end, secret filters, scoring values). Tune here, not in code.
-* `secrets.json`: the secret library (44 secrets in 5 categories). Custom content uses the same format and is loaded from
+* `secrets.json`: the secret library (105 secrets in 5 categories). Custom content uses the same format and is loaded from
   `GlassRoomConfig.custom_library_path`; invalid entries are skipped and reported.
 
 Entry format:
